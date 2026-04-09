@@ -1410,6 +1410,20 @@ def main():
         display_mode_display = "Header" if st.session_state.currency_display_mode == "header" else "Cell"
         time_format_display = "12-hour" if st.session_state.time_format == "12-hour" else "24-hour"
         st.caption(f"Theme: {st.session_state.theme.title()} | Time Format: {time_format_display} | Currency: {'৳' if st.session_state.show_currency_symbol else 'No Symbol'} | Format: {currency_format_display} | Display: {display_mode_display}")
+        with st.expander("About This App", expanded=False):
+            st.markdown(
+                """
+                Advance Excel Analysis is a browser-based data utility built with Streamlit.
+                Upload Excel or CSV files, inspect records, compare datasets, clean data,
+                apply filters, generate summaries, create charts, and export results without writing code.
+                """
+            )
+            st.markdown(
+                """
+                **Best for:** business reporting, spreadsheet review, data cleaning,
+                mismatch checking, and quick file-based analysis.
+                """
+            )
     
     # Main Tabs
     tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11, tab12 = st.tabs([

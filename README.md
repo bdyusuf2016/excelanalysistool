@@ -1,8 +1,25 @@
 # Advance Excel Analysis
 
-A Streamlit app for Excel and CSV analysis, comparison, filtering, cleaning, and export workflows.
+Advance Excel Analysis is a Streamlit app for fast, practical Excel and CSV analysis. It helps users inspect datasets, compare files, clean data, filter records, and export results without writing code.
 
-## Run locally
+## Features
+
+- Upload and analyze Excel and CSV files from the browser
+- Compare files and identify common or missing records
+- Filter, clean, and transform tabular data
+- Generate summaries for numeric and grouped analysis
+- Visualize data with charts and interactive plots
+- Export processed results back to Excel or CSV
+
+## Use Cases
+
+- Business reporting and spreadsheet review
+- Data cleaning before analysis
+- Comparing two sheets or files for mismatches
+- Quick exploration of uploaded datasets
+- Exporting filtered or summarized results for sharing
+
+## Run Locally
 
 ```bash
 streamlit run main.py
@@ -11,11 +28,23 @@ streamlit run main.py
 ## Deploy on Streamlit Community Cloud
 
 1. Push this project to a GitHub repository.
-2. Go to Streamlit Community Cloud and choose `New app`.
-3. Select your GitHub repository, branch, and set the main file path to `main.py`.
-4. Deploy the app.
+2. Open Streamlit Community Cloud.
+3. Create a new app and select your repository.
+4. Set the main file path to `main.py`.
+5. In `Advanced settings`, choose Python `3.12`.
+6. Click `Deploy`.
 
-## Deployment notes
+## Requirements
 
-- `requirements.txt` lists Python dependencies.
-- In Streamlit Community Cloud, choose Python `3.12` from `Advanced settings` during deployment.
+- Python 3.12 recommended for Streamlit Community Cloud
+- Dependencies are listed in `requirements.txt`
+
+## Main Files
+
+- `main.py` contains the Streamlit application
+- `requirements.txt` contains Python dependencies
+- `.gitignore` keeps local and build artifacts out of Git
+
+## Author
+
+Developed by Md. Yusuf Ali
