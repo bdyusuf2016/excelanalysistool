@@ -2,6 +2,9 @@ import os
 from datetime import datetime, timedelta
 from io import BytesIO
 import base64
+import hashlib
+import hmac
+import json
 import re
 import warnings
 
@@ -15,9 +18,18 @@ import plotly.express as px
 import plotly.graph_objects as go
 import seaborn as sns
 import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
 from plotly.subplots import make_subplots
 
 warnings.filterwarnings('ignore')
+
+WIDTH_STRETCH = "stretch"
+WIDTH_CONTENT = "content"
+PLOTLY_CHART_CONFIG = {}
+DEFAULT_LOGIN_USERS = {
+    "admin": {"password": "admin123", "role": "admin"},
+    "user": {"password": "user123", "role": "user"},
+}
 
 # Page configuration with enhanced settings
 st.set_page_config(
@@ -162,49 +174,48 @@ def load_css(theme='light'):
     st.markdown(custom_css, unsafe_allow_html=True)
 
 # Initialize session state for all settings
-if 'df_list' not in st.session_state:
-    st.session_state.df_list = []
-if 'current_df' not in st.session_state:
-    st.session_state.current_df = None
-if 'theme' not in st.session_state:
-    st.session_state.theme = 'light'
-if 'active_filters' not in st.session_state:
-    st.session_state.active_filters = []
-if 'time_format' not in st.session_state:
-    st.session_state.time_format = '12-hour'
-if 'date_format' not in st.session_state:
-    st.session_state.date_format = 'DD/MM/YYYY'
-if 'group_filter_results' not in st.session_state:
-    st.session_state.group_filter_results = None
-if 'show_currency_symbol' not in st.session_state:
-    st.session_state.show_currency_symbol = False
-if 'currency_format' not in st.session_state:
-    st.session_state.currency_format = 'auto'
-if 'decimal_digits' not in st.session_state:
-    st.session_state.decimal_digits = 2
-if 'digit_grouping' not in st.session_state:
-    st.session_state.digit_grouping = True
-if 'output_folder' not in st.session_state:
-    st.session_state.output_folder = os.getcwd()
-if 'page_size' not in st.session_state:
-    st.session_state.page_size = 25
-if 'currency_display_mode' not in st.session_state:
-    st.session_state.currency_display_mode = 'header'
+SESSION_STATE_DEFAULTS = {
+    'df_list': [],
+    'current_df': None,
+    'theme': 'light',
+    'active_filters': [],
+    'time_format': '12-hour',
+    'date_format': 'DD/MM/YYYY',
+    'group_filter_results': None,
+    'show_currency_symbol': False,
+    'currency_format': 'auto',
+    'decimal_digits': 2,
+    'digit_grouping': True,
+    'output_folder': os.getcwd(),
+    'page_size': 25,
+    'currency_display_mode': 'header',
+    'export_data_group_analysis': None,
+    'export_filename_group_analysis': None,
+    'export_data_group_filter': None,
+    'export_filename_group_filter': None,
+    'multi_common_rows_result': None,
+    'multi_common_rows_message': None,
+    'compare_result_df': None,
+    'compare_result_message': None,
+    'merge_result_df': None,
+    'lookup_result_df': None,
+    'lookup_result_message': None,
+    'lookup_result_matched_count': 0,
+    'lookup_result_unmatched_count': 0,
+    'combine_result_df': None,
+    'is_authenticated': False,
+    'auth_username': None,
+    'auth_role': None,
+}
 
-# NEW: Export data session states
-if 'export_data_group_analysis' not in st.session_state:
-    st.session_state.export_data_group_analysis = None
-if 'export_filename_group_analysis' not in st.session_state:
-    st.session_state.export_filename_group_analysis = None
-if 'export_data_group_filter' not in st.session_state:
-    st.session_state.export_data_group_filter = None
-if 'export_filename_group_filter' not in st.session_state:
-    st.session_state.export_filename_group_filter = None
+for state_key, default_value in SESSION_STATE_DEFAULTS.items():
+    if state_key not in st.session_state:
+        st.session_state[state_key] = default_value
 
 # Developer Information
 DEVELOPER_INFO = {
     "name": "Excel Analysis Pro",
-    "version": "2.5.0",
+    "version": "2.6.0",
     "developer": "Md. Yusuf Ali",
     "contact": "mdyusufcbc@gmail.com | +8801933814200",
     "website": "https://facebook.com/bdyusuf2016",
@@ -682,6 +693,234 @@ def enrich_child_with_master_columns(master_df, child_df, master_key, child_key,
 
     except Exception as e:
         return pd.DataFrame(), f"Master-child lookup error: {str(e)}", 0, 0
+
+def render_output_column_selector(df, editor_key):
+    """Let users choose output columns and order for preview/export."""
+    st.subheader("Output Columns")
+    st.caption("Select which columns to keep and set their order for preview and export.")
+
+    output_config_df = pd.DataFrame({
+        "column": list(df.columns),
+        "include": [True] * len(df.columns),
+        "order": list(range(1, len(df.columns) + 1))
+    })
+
+    edited_output_config = st.data_editor(
+        output_config_df,
+        width=WIDTH_STRETCH,
+        hide_index=True,
+        disabled=["column"],
+        column_config={
+            "column": st.column_config.TextColumn("Column"),
+            "include": st.column_config.CheckboxColumn("Keep"),
+            "order": st.column_config.NumberColumn("Order", min_value=1, step=1)
+        },
+        key=editor_key
+    )
+
+    selected_output_columns = edited_output_config[
+        edited_output_config["include"]
+    ].sort_values(["order", "column"])["column"].tolist()
+
+    if not selected_output_columns:
+        return pd.DataFrame(), selected_output_columns
+
+    return df[selected_output_columns].copy(), selected_output_columns
+
+def update_session_state_values(**kwargs):
+    """Update one or more session state values together."""
+    for key, value in kwargs.items():
+        st.session_state[key] = value
+
+def hash_password(password):
+    """Hash a plain-text password with SHA-256."""
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+def get_default_login_users():
+    """Return default bundled login users with hashed passwords."""
+    return {
+        username: {
+            "password_hash": hash_password(config["password"]),
+            "role": config["role"]
+        }
+        for username, config in DEFAULT_LOGIN_USERS.items()
+    }
+
+def get_streamlit_secrets():
+    """Safely return Streamlit secrets when configured, otherwise an empty dict."""
+    try:
+        return dict(st.secrets)
+    except StreamlitSecretNotFoundError:
+        return {}
+
+def parse_login_users(raw_value):
+    """Parse multi-user credentials from a JSON string or simple delimited string."""
+    if not raw_value:
+        return {}
+
+    parsed_users = {}
+
+    try:
+        data = json.loads(raw_value)
+        if isinstance(data, dict):
+            for username, config in data.items():
+                if isinstance(config, dict):
+                    password_hash = config.get("password_hash")
+                    plain_password = config.get("password")
+                    role = str(config.get("role", "user"))
+                    if password_hash or plain_password:
+                        parsed_users[str(username)] = {
+                            "password_hash": str(password_hash or hash_password(str(plain_password))),
+                            "role": role
+                        }
+            return parsed_users
+    except json.JSONDecodeError:
+        pass
+
+    for item in str(raw_value).split(","):
+        parts = [part.strip() for part in item.split(":")]
+        if len(parts) >= 2:
+            username = parts[0]
+            plain_password = parts[1]
+            role = parts[2] if len(parts) >= 3 and parts[2] else "user"
+            parsed_users[username] = {
+                "password_hash": hash_password(plain_password),
+                "role": role
+            }
+
+    return parsed_users
+
+def get_login_users():
+    """Resolve login users from Streamlit secrets or environment variables."""
+    secrets = get_streamlit_secrets()
+    configured_users = {}
+
+    secret_users = secrets.get("app_login_users")
+    env_users = os.getenv("APP_LOGIN_USERS")
+
+    if isinstance(secret_users, dict):
+        for username, config in secret_users.items():
+            if isinstance(config, dict):
+                password_hash = config.get("password_hash")
+                plain_password = config.get("password")
+                role = str(config.get("role", "user"))
+                if password_hash or plain_password:
+                    configured_users[str(username)] = {
+                        "password_hash": str(password_hash or hash_password(str(plain_password))),
+                        "role": role
+                    }
+    elif secret_users:
+        configured_users = parse_login_users(secret_users)
+    elif env_users:
+        configured_users = parse_login_users(env_users)
+
+    if configured_users:
+        return configured_users, False
+
+    return get_default_login_users(), True
+
+def verify_login(username, password):
+    """Verify a username/password pair and return auth details."""
+    login_users, _ = get_login_users()
+    normalized_username = username.strip()
+    user_config = login_users.get(normalized_username)
+
+    if not user_config:
+        return False, None
+
+    if hmac.compare_digest(hash_password(password), user_config["password_hash"]):
+        return True, {
+            "username": normalized_username,
+            "role": user_config["role"]
+        }
+
+    return False, None
+
+def render_login_screen():
+    """Render the login form and return True when authenticated."""
+    login_users, using_default_users = get_login_users()
+
+    login_col1, login_col2, login_col3 = st.columns([1, 1.2, 1])
+    with login_col2:
+        st.title("🔐 Login Required")
+        st.caption("Sign in to access the Excel analysis workspace.")
+
+        if using_default_users:
+            default_accounts = " | ".join(
+                f"`{username}` / `{config['password']}` ({config['role']})"
+                for username, config in DEFAULT_LOGIN_USERS.items()
+            )
+            st.warning(
+                f"Default accounts are active: {default_accounts}. "
+                "Set `APP_LOGIN_USERS` or `st.secrets['app_login_users']` to change them."
+            )
+        else:
+            st.caption(f"Configured users: {', '.join(sorted(login_users.keys()))}")
+
+        with st.form("login_form"):
+            username = st.text_input("Username")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Login", type="primary")
+
+        if submitted:
+            is_valid, auth_details = verify_login(username, password)
+            if is_valid:
+                update_session_state_values(
+                    is_authenticated=True,
+                    auth_username=auth_details["username"],
+                    auth_role=auth_details["role"]
+                )
+                st.success("Login successful.")
+                st.rerun()
+            else:
+                st.error("Invalid username or password.")
+
+    return st.session_state.is_authenticated
+
+def render_dataframe_preview_and_excel_download(
+    df,
+    sheet_name,
+    file_prefix,
+    download_label,
+    download_key,
+    preview_subheader=None,
+    download_subheader=None,
+    generate_button_label=None,
+    generate_button_key=None
+):
+    """Render dataframe preview and Excel export controls."""
+    if preview_subheader:
+        st.subheader(preview_subheader)
+
+    st.dataframe(df.head(st.session_state.page_size), width=WIDTH_STRETCH)
+
+    if download_subheader:
+        st.subheader(download_subheader)
+
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    file_name = f"{file_prefix}_{timestamp}.xlsx"
+
+    if generate_button_label and generate_button_key:
+        export_data = None
+        if st.button(generate_button_label, key=generate_button_key):
+            export_data = export_dataframe_to_excel(df, sheet_name, file_name)
+    else:
+        export_data = export_dataframe_to_excel(df, sheet_name, file_name)
+
+    if export_data:
+        st.download_button(
+            label=download_label,
+            data=export_data,
+            file_name=file_name,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key=download_key
+        )
+    elif not (generate_button_label and generate_button_key):
+        st.error("Failed to generate export file")
+
+def render_plotly_chart(fig, width=WIDTH_STRETCH, config=None):
+    """Render Plotly charts through a single config-based wrapper."""
+    st.plotly_chart(fig, width=width, config=config or PLOTLY_CHART_CONFIG)
 
 # Advanced Filtering with Multiple Criteria
 def advanced_filter_dataframe(df, filters):
@@ -1380,6 +1619,10 @@ def export_group_filter_enhanced(results, group_column, analysis_name="group_fil
 def main():
     # Load CSS based on theme
     load_css(st.session_state.theme)
+
+    if not st.session_state.is_authenticated:
+        render_login_screen()
+        return
     
     # Format current time based on selection
     if st.session_state.time_format == "12-hour":
@@ -1397,6 +1640,9 @@ def main():
     
     # Main Header
     col1, col2, col3 = st.columns([1, 2, 1])
+    with col1:
+        st.caption(f"User: {st.session_state.auth_username}")
+        st.caption(f"Role: {st.session_state.auth_role}")
     with col2:
         st.title("📊 Professional Excel Analysis Tool")
         st.markdown(f"**Current Time**: {current_time} | **Date**: {current_date}")
@@ -1424,6 +1670,14 @@ def main():
                 mismatch checking, and quick file-based analysis.
                 """
             )
+    with col3:
+        if st.button("Logout", key="logout_button"):
+            update_session_state_values(
+                is_authenticated=False,
+                auth_username=None,
+                auth_role=None
+            )
+            st.rerun()
     
     # Main Tabs
     tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11, tab12 = st.tabs([
@@ -1639,7 +1893,7 @@ def main():
                 # Show filtered data with download option
                 if st.session_state.current_df is not None and len(st.session_state.current_df) != len(df):
                     st.subheader("Filtered Data Preview")
-                    st.dataframe(st.session_state.current_df.head(st.session_state.page_size), use_container_width=True)
+                    st.dataframe(st.session_state.current_df.head(st.session_state.page_size), width=WIDTH_STRETCH)
                     st.info(f"Showing {len(st.session_state.current_df)} of {len(df)} rows ({len(st.session_state.current_df)/len(df)*100:.1f}%)")
                     
                     # ADDED: Excel Download for Advanced Filter
@@ -1667,42 +1921,61 @@ def main():
         st.header("🔄 Enhanced File Comparison")
         
         if len(st.session_state.df_list) >= 2:
-            st.subheader("Common Rows Across Multiple Files")
-            st.caption("Select multiple files and matching columns to find rows that exist in every selected file.")
+            compare_subtab1, compare_subtab2 = st.tabs([
+                "🔍 Common Rows",
+                "⚖️ Two-File Compare"
+            ])
 
-            multi_common_files = st.multiselect(
-                "Select files for common row analysis",
-                [f['name'] for f in st.session_state.df_list],
-                default=[f['name'] for f in st.session_state.df_list[:2]],
-                key="multi_common_files"
-            )
+            with compare_subtab1:
+                st.subheader("Common Rows Across Multiple Files")
+                st.caption("Select multiple files and matching columns to find rows that exist in every selected file.")
 
-            if len(multi_common_files) >= 2:
-                selected_common_file_info = [
-                    f for f in st.session_state.df_list if f['name'] in multi_common_files
-                ]
+                multi_common_files = st.multiselect(
+                    "Select files for common row analysis",
+                    [f['name'] for f in st.session_state.df_list],
+                    default=[f['name'] for f in st.session_state.df_list[:2]],
+                    key="multi_common_files"
+                )
 
-                multi_common_columns = sorted(
-                    set.intersection(*[set(f['dataframe'].columns) for f in selected_common_file_info])
-                ) if selected_common_file_info else []
+                if len(multi_common_files) >= 2:
+                    selected_common_file_info = [
+                        f for f in st.session_state.df_list if f['name'] in multi_common_files
+                    ]
 
-                if multi_common_columns:
-                    selected_multi_common_columns = st.multiselect(
-                        "Select common columns for row matching",
-                        multi_common_columns,
-                        default=multi_common_columns[:min(3, len(multi_common_columns))],
-                        key="multi_common_columns"
-                    )
+                    multi_common_columns = sorted(
+                        set.intersection(*[set(f['dataframe'].columns) for f in selected_common_file_info])
+                    ) if selected_common_file_info else []
 
-                    if st.button("Find Common Rows Across Files", key="find_multi_common_rows"):
-                        common_rows_df, common_rows_message = find_common_rows_across_files(
-                            selected_common_file_info,
-                            selected_multi_common_columns
+                    if multi_common_columns:
+                        selected_multi_common_columns = st.multiselect(
+                            "Select common columns for row matching",
+                            multi_common_columns,
+                            default=multi_common_columns[:min(3, len(multi_common_columns))],
+                            key="multi_common_columns"
                         )
 
-                        if not common_rows_df.empty:
-                            st.session_state.current_df = common_rows_df
-                            st.success(common_rows_message)
+                        if st.button("Find Common Rows Across Files", key="find_multi_common_rows"):
+                            common_rows_df, common_rows_message = find_common_rows_across_files(
+                                selected_common_file_info,
+                                selected_multi_common_columns
+                            )
+
+                            if not common_rows_df.empty:
+                                st.session_state.current_df = common_rows_df
+                                update_session_state_values(
+                                    multi_common_rows_result=common_rows_df,
+                                    multi_common_rows_message=common_rows_message
+                                )
+                            else:
+                                update_session_state_values(
+                                    multi_common_rows_result=None,
+                                    multi_common_rows_message=None
+                                )
+                                st.warning(common_rows_message)
+
+                        if st.session_state.multi_common_rows_result is not None:
+                            common_rows_df = st.session_state.multi_common_rows_result.copy()
+                            st.success(st.session_state.multi_common_rows_message)
 
                             metric_col1, metric_col2, metric_col3 = st.columns(3)
                             with metric_col1:
@@ -1712,136 +1985,141 @@ def main():
                             with metric_col3:
                                 st.metric("Common Rows", len(common_rows_df))
 
-                            st.dataframe(
-                                common_rows_df.head(st.session_state.page_size),
-                                use_container_width=True
-                            )
-
-                            export_common_rows = export_dataframe_to_excel(
+                            common_rows_df, selected_output_columns = render_output_column_selector(
                                 common_rows_df,
-                                "Common_Rows",
-                                f"common_rows_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+                                "multi_common_output_editor"
                             )
 
-                            if export_common_rows:
-                                st.download_button(
-                                    label="Download Common Rows (Excel)",
-                                    data=export_common_rows,
-                                    file_name=f"common_rows_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
-                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                    key="download_multi_common_rows_excel"
+                            if selected_output_columns:
+                                render_dataframe_preview_and_excel_download(
+                                    common_rows_df,
+                                    "Common_Rows",
+                                    "common_rows",
+                                    "Download Common Rows (Excel)",
+                                    "download_multi_common_rows_excel"
                                 )
-                        else:
-                            st.warning(common_rows_message)
-                else:
-                    st.warning("No shared columns were found across the selected files.")
-            else:
-                st.info("Select at least 2 files to find common rows across multiple files.")
-
-            st.divider()
-            st.subheader("Two-File Comparison")
-
-            col1, col2 = st.columns(2)
-            
-            with col1:
-                file1 = st.selectbox("Select first file", 
-                                   [f['name'] for f in st.session_state.df_list], key="compare_file1")
-                df1 = next(f['dataframe'] for f in st.session_state.df_list if f['name'] == file1)
-                st.write(f"**Shape:** {df1.shape}")
-                st.write(f"**Columns:** {list(df1.columns)}")
-                # Select columns for file 1
-                selected_columns_file1 = st.multiselect(
-                    "Select columns from first file",
-                    list(df1.columns),
-                    default=list(df1.columns)[:min(3, len(df1.columns))],
-                    key="compare_columns_file1"
-                )
-            
-            with col2:
-                file2 = st.selectbox("Select second file", 
-                                   [f['name'] for f in st.session_state.df_list], key="compare_file2")
-                df2 = next(f['dataframe'] for f in st.session_state.df_list if f['name'] == file2)
-                st.write(f"**Shape:** {df2.shape}")
-                st.write(f"**Columns:** {list(df2.columns)}")
-                # Select columns for file 2
-                selected_columns_file2 = st.multiselect(
-                    "Select columns from second file",
-                    list(df2.columns),
-                    default=list(df2.columns)[:min(3, len(df2.columns))],
-                    key="compare_columns_file2"
-                )
-            
-            st.subheader("Comparison Settings")
-            # Only show common columns if both selections are not empty
-            if selected_columns_file1 and selected_columns_file2:
-                compare_columns = list(set(selected_columns_file1) & set(selected_columns_file2))
-            else:
-                compare_columns = []
-            
-            compare_type = st.selectbox(
-                "Comparison Type",
-                [
-                    "matching_rows", 
-                    "not_matching_rows", 
-                    "both_rows",
-                    "in_file1_only", 
-                    "in_file2_only",
-                    "column_differences",
-                    "missing_in_file1",
-                    "missing_in_file2"
-                ],
-                format_func=lambda x: {
-                    "matching_rows": "Matching Rows",
-                    "not_matching_rows": "Not Matching Rows", 
-                    "both_rows": "All Rows (Both Files)",
-                    "in_file1_only": "Rows Only in First File",
-                    "in_file2_only": "Rows Only in Second File",
-                    "column_differences": "Column Value Differences",
-                    "missing_in_file1": "Missing in File 1",
-                    "missing_in_file2": "Missing in File 2"
-                }[x],
-                key="compare_type"
-            )
-            
-            if st.button("Compare Files", key="compare_btn"):
-                if not compare_columns and compare_type != "column_differences":
-                    st.warning("Please select at least one common column for comparison.")
-                else:
-                    # Handle new comparison types
-                    if compare_type == "missing_in_file1":
-                        # Rows present in file2 but not in file1
-                        result = df2.merge(df1, on=compare_columns, how='left', indicator=True)
-                        missing = result[result['_merge'] == 'left_only']
-                        missing_display = missing.drop(columns=['_merge']) if '_merge' in missing.columns else missing
-                        st.write(f"Rows missing in File 1: {len(missing_display)}")
-                        st.dataframe(missing_display, use_container_width=True)
-                        # Export download
-                        excel_bytes = export_dataframe_to_excel(missing_display, sheet_name='Missing_in_File1', file_name=f"missing_in_file1_{file2}.xlsx")
-                        if excel_bytes:
-                            st.download_button("Download Missing in File 1 (Excel)", data=excel_bytes, file_name=f"missing_in_file1_{file2}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-                    elif compare_type == "missing_in_file2":
-                        # Rows present in file1 but not in file2
-                        result = df1.merge(df2, on=compare_columns, how='left', indicator=True)
-                        missing = result[result['_merge'] == 'left_only']
-                        missing_display = missing.drop(columns=['_merge']) if '_merge' in missing.columns else missing
-                        st.write(f"Rows missing in File 2: {len(missing_display)}")
-                        st.dataframe(missing_display, use_container_width=True)
-                        # Export download
-                        excel_bytes = export_dataframe_to_excel(missing_display, sheet_name='Missing_in_File2', file_name=f"missing_in_file2_{file1}.xlsx")
-                        if excel_bytes:
-                            st.download_button("Download Missing in File 2 (Excel)", data=excel_bytes, file_name=f"missing_in_file2_{file1}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                            else:
+                                st.warning("Select at least one output column.")
                     else:
-                        result_df, message = enhanced_compare_dataframes(
-                            df1, df2, compare_type, compare_columns
-                        )
+                        st.warning("No shared columns were found across the selected files.")
+                else:
+                    st.info("Select at least 2 files to find common rows across multiple files.")
+
+            with compare_subtab2:
+                st.subheader("Two-File Comparison")
+
+                col1, col2 = st.columns(2)
+                
+                with col1:
+                    file1 = st.selectbox("Select first file", 
+                                       [f['name'] for f in st.session_state.df_list], key="compare_file1")
+                    df1 = next(f['dataframe'] for f in st.session_state.df_list if f['name'] == file1)
+                    st.write(f"**Shape:** {df1.shape}")
+                    st.write(f"**Columns:** {list(df1.columns)}")
+                    selected_columns_file1 = st.multiselect(
+                        "Select columns from first file",
+                        list(df1.columns),
+                        default=list(df1.columns)[:min(3, len(df1.columns))],
+                        key="compare_columns_file1"
+                    )
+                
+                with col2:
+                    file2 = st.selectbox("Select second file", 
+                                       [f['name'] for f in st.session_state.df_list], key="compare_file2")
+                    df2 = next(f['dataframe'] for f in st.session_state.df_list if f['name'] == file2)
+                    st.write(f"**Shape:** {df2.shape}")
+                    st.write(f"**Columns:** {list(df2.columns)}")
+                    selected_columns_file2 = st.multiselect(
+                        "Select columns from second file",
+                        list(df2.columns),
+                        default=list(df2.columns)[:min(3, len(df2.columns))],
+                        key="compare_columns_file2"
+                    )
+            
+                st.subheader("Comparison Settings")
+                if selected_columns_file1 and selected_columns_file2:
+                    compare_columns = list(set(selected_columns_file1) & set(selected_columns_file2))
+                else:
+                    compare_columns = []
+                
+                compare_type = st.selectbox(
+                    "Comparison Type",
+                    [
+                        "matching_rows",
+                        "not_matching_rows",
+                        "both_rows",
+                        "in_file1_only",
+                        "in_file2_only",
+                        "column_differences",
+                        "missing_in_file1",
+                        "missing_in_file2"
+                    ],
+                    format_func=lambda x: {
+                        "matching_rows": "Matching Rows",
+                        "not_matching_rows": "Not Matching Rows",
+                        "both_rows": "All Rows (Both Files)",
+                        "in_file1_only": "Rows Only in First File",
+                        "in_file2_only": "Rows Only in Second File",
+                        "column_differences": "Column Value Differences",
+                        "missing_in_file1": "Missing in File 1",
+                        "missing_in_file2": "Missing in File 2"
+                    }[x],
+                    key="compare_type"
+                )
+                
+                if st.button("Compare Files", key="compare_btn"):
+                    if not compare_columns and compare_type != "column_differences":
+                        st.warning("Please select at least one common column for comparison.")
+                    else:
+                        if compare_type == "missing_in_file1":
+                            result = df2.merge(df1, on=compare_columns, how='left', indicator=True)
+                            missing = result[result['_merge'] == 'left_only']
+                            missing_display = missing.drop(columns=['_merge']) if '_merge' in missing.columns else missing
+                            update_session_state_values(
+                                compare_result_df=None,
+                                compare_result_message=None
+                            )
+                            st.write(f"Rows missing in File 1: {len(missing_display)}")
+                            st.dataframe(missing_display, width=WIDTH_STRETCH)
+                            excel_bytes = export_dataframe_to_excel(missing_display, sheet_name='Missing_in_File1', file_name=f"missing_in_file1_{file2}.xlsx")
+                            if excel_bytes:
+                                st.download_button("Download Missing in File 1 (Excel)", data=excel_bytes, file_name=f"missing_in_file1_{file2}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                        elif compare_type == "missing_in_file2":
+                            result = df1.merge(df2, on=compare_columns, how='left', indicator=True)
+                            missing = result[result['_merge'] == 'left_only']
+                            missing_display = missing.drop(columns=['_merge']) if '_merge' in missing.columns else missing
+                            update_session_state_values(
+                                compare_result_df=None,
+                                compare_result_message=None
+                            )
+                            st.write(f"Rows missing in File 2: {len(missing_display)}")
+                            st.dataframe(missing_display, width=WIDTH_STRETCH)
+                            excel_bytes = export_dataframe_to_excel(missing_display, sheet_name='Missing_in_File2', file_name=f"missing_in_file2_{file1}.xlsx")
+                            if excel_bytes:
+                                st.download_button("Download Missing in File 2 (Excel)", data=excel_bytes, file_name=f"missing_in_file2_{file1}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                        else:
+                            result_df, message = enhanced_compare_dataframes(
+                                df1, df2, compare_type, compare_columns
+                            )
+                            
+                            if not result_df.empty:
+                                st.session_state.current_df = result_df
+                                update_session_state_values(
+                                    compare_result_df=result_df,
+                                    compare_result_message=message
+                                )
+                            else:
+                                update_session_state_values(
+                                    compare_result_df=None,
+                                    compare_result_message=None
+                                )
                         
-                        if not result_df.empty:
-                            st.session_state.current_df = result_df
+                        if st.session_state.compare_result_df is not None:
+                            result_df = st.session_state.compare_result_df.copy()
                             
                             st.subheader("Comparison Results")
-                            st.success(message)
+                            st.success(st.session_state.compare_result_message)
                             
-                            # Show comparison statistics
                             col1, col2, col3, col4 = st.columns(4)
                             with col1:
                                 st.metric("File 1 Rows", df1.shape[0])
@@ -1851,39 +2129,41 @@ def main():
                                 st.metric("Result Rows", result_df.shape[0])
                             with col4:
                                 st.metric("Common Columns", len(compare_columns))
-                        
-                            st.dataframe(result_df.head(st.session_state.page_size), use_container_width=True)
-                            
-                            # ADDED: Excel Download for Compare Files
-                            st.subheader("📥 Download Comparison Results")
-                            if st.button("Export Comparison Results to Excel", key="export_compare_results"):
-                                export_data = export_dataframe_to_excel(
-                                    result_df, 
-                                    "Comparison_Results",
-                                    f"comparison_results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+
+                            result_df, selected_compare_output_columns = render_output_column_selector(
+                                result_df,
+                                "compare_output_editor"
                             )
-                            
-                            if export_data:
-                                st.download_button(
-                                    label="📥 Download Excel File",
-                                    data=export_data,
-                                    file_name=f"comparison_results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
-                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                    key="download_compare_excel"
+
+                            if selected_compare_output_columns:
+                                render_dataframe_preview_and_excel_download(
+                                    result_df,
+                                    "Comparison_Results",
+                                    "comparison_results",
+                                    "📥 Download Excel File",
+                                    "download_compare_excel",
+                                    download_subheader="📥 Download Comparison Results",
+                                    generate_button_label="Export Comparison Results to Excel",
+                                    generate_button_key="export_compare_results"
                                 )
-                        
-                        # Show detailed common columns info
-                        with st.expander("Common Columns Details"):
-                            st.write("**Common Columns:**", compare_columns)
-            else:
-                pass  # No action needed if no other comparison type matches
+                            else:
+                                st.warning("Select at least one output column.")
+                            
+                            with st.expander("Common Columns Details"):
+                                st.write("**Common Columns:**", compare_columns)
         else:
             st.warning("Need at least 2 files for comparison")
 
     # Tab 4: Merge Files - ADDED Excel Download
     with tab4:
-            st.header("🔄 File Merging")
-            if len(st.session_state.df_list) >= 2:
+        st.header("🔄 File Merging")
+        if len(st.session_state.df_list) >= 2:
+            merge_subtab1, merge_subtab2 = st.tabs([
+                "🧩 Master-Child Lookup",
+                "🔗 Standard Merge"
+            ])
+
+            with merge_subtab1:
                 st.subheader("Master to Child Column Lookup")
                 st.caption("Use a key column from the child file to bring specific columns from the master file into the child file.")
 
@@ -1925,6 +2205,12 @@ def main():
 
                 if st.button("Add Master Columns to Child File", key="lookup_enrich_btn", type="primary"):
                     if master_file == child_file:
+                        update_session_state_values(
+                            lookup_result_df=None,
+                            lookup_result_message=None,
+                            lookup_result_matched_count=0,
+                            lookup_result_unmatched_count=0
+                        )
                         st.warning("Please select different files for master and child.")
                     else:
                         enriched_child_df, lookup_message, matched_count, unmatched_count = enrich_child_with_master_columns(
@@ -1937,39 +2223,50 @@ def main():
 
                         if not enriched_child_df.empty:
                             st.session_state.current_df = enriched_child_df
-                            st.success(lookup_message)
-
-                            lookup_metric1, lookup_metric2, lookup_metric3 = st.columns(3)
-                            with lookup_metric1:
-                                st.metric("Child Rows", len(enriched_child_df))
-                            with lookup_metric2:
-                                st.metric("Matched Rows", matched_count)
-                            with lookup_metric3:
-                                st.metric("Unmatched Rows", unmatched_count)
-
-                            st.dataframe(
-                                enriched_child_df.head(st.session_state.page_size),
-                                use_container_width=True
+                            update_session_state_values(
+                                lookup_result_df=enriched_child_df,
+                                lookup_result_message=lookup_message,
+                                lookup_result_matched_count=matched_count,
+                                lookup_result_unmatched_count=unmatched_count
                             )
-
-                            lookup_export_data = export_dataframe_to_excel(
-                                enriched_child_df,
-                                "Child_With_Master_Columns",
-                                f"child_with_master_columns_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-                            )
-
-                            if lookup_export_data:
-                                st.download_button(
-                                    label="Download Enriched Child File (Excel)",
-                                    data=lookup_export_data,
-                                    file_name=f"child_with_master_columns_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
-                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                    key="download_lookup_excel"
-                                )
                         else:
+                            update_session_state_values(
+                                lookup_result_df=None,
+                                lookup_result_message=None,
+                                lookup_result_matched_count=0,
+                                lookup_result_unmatched_count=0
+                            )
                             st.warning(lookup_message)
 
-                st.divider()
+                if st.session_state.lookup_result_df is not None:
+                    enriched_child_df = st.session_state.lookup_result_df.copy()
+                    st.success(st.session_state.lookup_result_message)
+
+                    lookup_metric1, lookup_metric2, lookup_metric3 = st.columns(3)
+                    with lookup_metric1:
+                        st.metric("Child Rows", len(enriched_child_df))
+                    with lookup_metric2:
+                        st.metric("Matched Rows", st.session_state.lookup_result_matched_count)
+                    with lookup_metric3:
+                        st.metric("Unmatched Rows", st.session_state.lookup_result_unmatched_count)
+
+                    enriched_child_df, selected_lookup_output_columns = render_output_column_selector(
+                        enriched_child_df,
+                        "lookup_output_editor"
+                    )
+
+                    if selected_lookup_output_columns:
+                        render_dataframe_preview_and_excel_download(
+                            enriched_child_df,
+                            "Child_With_Master_Columns",
+                            "child_with_master_columns",
+                            "Download Enriched Child File (Excel)",
+                            "download_lookup_excel"
+                        )
+                    else:
+                        st.warning("Select at least one output column.")
+
+            with merge_subtab2:
                 st.subheader("Standard File Merge")
 
                 col1, col2 = st.columns(2)
@@ -2013,10 +2310,8 @@ def main():
                 if st.button("Merge Files", key="merge_btn", type="primary"):
                     try:
                         if merge_type == "concatenate":
-                            # FIXED: Proper concatenation
                             merged_df = enhanced_concatenate(df1_merge, df2_merge)
                             st.success(f"✅ Files concatenated successfully! Total rows: {len(merged_df)}")
-                            
                         else:
                             if merge_on:
                                 merged_df = pd.merge(df1_merge, df2_merge, 
@@ -2030,63 +2325,61 @@ def main():
                         
                         if not merged_df.empty:
                             st.session_state.current_df = merged_df
-                            st.success(f"Merge successful! Result: {merged_df.shape[0]} rows × {merged_df.shape[1]} columns")
-                            
-                            # Show merge summary
-                            col1, col2, col3, col4 = st.columns(4)
-                            with col1:
-                                st.metric("File 1 Rows", len(df1_merge))
-                            with col2:
-                                st.metric("File 2 Rows", len(df2_merge))
-                            with col3:
-                                st.metric("Merged Rows", len(merged_df))
-                            with col4:
-                                st.metric("Merged Columns", len(merged_df.columns))
-                            
-                            # Show data preview
-                            st.subheader("Merged Data Preview")
-                            st.dataframe(merged_df.head(st.session_state.page_size), use_container_width=True)
-                            
-                            # FIXED: Excel Download for Merge Files
-                            st.subheader("📥 Download Merged Data")
-                            
-                            # Generate export file immediately
-                            export_data = export_dataframe_to_excel(
-                                merged_df, 
-                                "Merged_Data",
-                                f"merged_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-                            )
-                            
-                            if export_data:
-                                st.download_button(
-                                    label="📥 Download Excel File",
-                                    data=export_data,
-                                    file_name=f"merged_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
-                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                    key="download_merged_excel"
-                                )
-                            else:
-                                st.error("Failed to generate export file")
-                            
-                            # Show column mapping info
-                            with st.expander("Column Mapping Information"):
-                                st.write("**Original File 1 Columns:**", list(df1_merge.columns))
-                                st.write("**Original File 2 Columns:**", list(df2_merge.columns))
-                                st.write("**Merged Columns:**", list(merged_df.columns))
-                                
-                                if merge_type != "concatenate":
-                                    common_cols = set(df1_merge.columns) & set(df2_merge.columns)
-                                    if common_cols:
-                                        st.write("**Common Columns (used for merge):**", list(common_cols))
-                                    unique_cols = (set(df1_merge.columns) | set(df2_merge.columns)) - common_cols
-                                    if unique_cols:
-                                        st.write("**Unique Columns:**", list(unique_cols))
+                            update_session_state_values(merge_result_df=merged_df)
+                        else:
+                            update_session_state_values(merge_result_df=None)
                     
                     except Exception as e:
+                        update_session_state_values(merge_result_df=None)
                         st.error(f"Merge error: {str(e)}")
                         st.info("Tip: Ensure both files have compatible data types in common columns")
-            else:
-                st.warning("Need at least 2 files for merging")
+
+                if st.session_state.merge_result_df is not None:
+                    merged_df = st.session_state.merge_result_df.copy()
+                    st.success(f"Merge successful! Result: {merged_df.shape[0]} rows × {merged_df.shape[1]} columns")
+                    
+                    col1, col2, col3, col4 = st.columns(4)
+                    with col1:
+                        st.metric("File 1 Rows", len(df1_merge))
+                    with col2:
+                        st.metric("File 2 Rows", len(df2_merge))
+                    with col3:
+                        st.metric("Merged Rows", len(merged_df))
+                    with col4:
+                        st.metric("Merged Columns", len(merged_df.columns))
+
+                    merged_df, selected_merge_output_columns = render_output_column_selector(
+                        merged_df,
+                        "merge_output_editor"
+                    )
+
+                    if selected_merge_output_columns:
+                        render_dataframe_preview_and_excel_download(
+                            merged_df,
+                            "Merged_Data",
+                            "merged_data",
+                            "📥 Download Excel File",
+                            "download_merged_excel",
+                            preview_subheader="Merged Data Preview",
+                            download_subheader="📥 Download Merged Data"
+                        )
+                    else:
+                        st.warning("Select at least one output column.")
+                    
+                    with st.expander("Column Mapping Information"):
+                        st.write("**Original File 1 Columns:**", list(df1_merge.columns))
+                        st.write("**Original File 2 Columns:**", list(df2_merge.columns))
+                        st.write("**Merged Columns:**", list(merged_df.columns))
+                        
+                        if merge_type != "concatenate":
+                            common_cols = set(df1_merge.columns) & set(df2_merge.columns)
+                            if common_cols:
+                                st.write("**Common Columns (used for merge):**", list(common_cols))
+                            unique_cols = (set(df1_merge.columns) | set(df2_merge.columns)) - common_cols
+                            if unique_cols:
+                                st.write("**Unique Columns:**", list(unique_cols))
+        else:
+            st.warning("Need at least 2 files for merging")
 
     # Tab 5: Combine Files - FIXED Download Button
     with tab5:
@@ -2120,32 +2413,32 @@ def main():
                     
                     if not combined_df.empty:
                         st.session_state.current_df = combined_df
-                        st.success(f"✅ {len(selected_files)} files combined successfully!")
-                        st.write(f"**Combined Dataset:** {combined_df.shape[0]} rows × {combined_df.shape[1]} columns")
-                        st.dataframe(combined_df.head(st.session_state.page_size), use_container_width=True)
-                        
-                        # FIXED: Excel Download for Combine Files
-                        st.subheader("📥 Download Combined Data")
-                        
-                        # Generate export file immediately
-                        export_data = export_dataframe_to_excel(
-                            combined_df, 
-                            "Combined_Data",
-                            f"combined_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-                        )
-                        
-                        if export_data:
-                            st.download_button(
-                                label="📥 Download Excel File",
-                                data=export_data,
-                                file_name=f"combined_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
-                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                key="download_combined_excel"
-                            )
-                        else:
-                            st.error("Failed to generate export file")
+                        update_session_state_values(combine_result_df=combined_df)
                     else:
+                        update_session_state_values(combine_result_df=None)
                         st.error("Failed to combine files")
+
+                if st.session_state.combine_result_df is not None:
+                    combined_df = st.session_state.combine_result_df.copy()
+                    st.success(f"✅ {len(selected_files)} files combined successfully!")
+                    st.write(f"**Combined Dataset:** {combined_df.shape[0]} rows × {combined_df.shape[1]} columns")
+
+                    combined_df, selected_combine_output_columns = render_output_column_selector(
+                        combined_df,
+                        "combine_output_editor"
+                    )
+
+                    if selected_combine_output_columns:
+                        render_dataframe_preview_and_excel_download(
+                            combined_df,
+                            "Combined_Data",
+                            "combined_data",
+                            "📥 Download Excel File",
+                            "download_combined_excel",
+                            download_subheader="📥 Download Combined Data"
+                        )
+                    else:
+                        st.warning("Select at least one output column.")
             else:
                 st.warning("Please select at least 2 files to combine")
         else:
@@ -2254,7 +2547,7 @@ def main():
                         )
                     )
                 
-                st.dataframe(preview_data, use_container_width=True)
+                st.dataframe(preview_data, width=WIDTH_STRETCH)
                 
                 # Show current symbol status
                 symbol_status = "Enabled" if st.session_state.show_currency_symbol else "Disabled"
@@ -2372,7 +2665,7 @@ def main():
                                 fig = px.box(df, x=x_col, y=y_col, title=chart_title or f"Box Plot of {y_col} by {x_col}")
                         
                         if fig:
-                            st.plotly_chart(fig, use_container_width=True)
+                            render_plotly_chart(fig)
                             
                             # Show data summary with proper formatting
                             st.subheader("Data Summary")
@@ -2435,7 +2728,7 @@ def main():
                                             title=f"{hist_col} (Taka)"
                                         )
                                     )
-                        st.plotly_chart(fig, use_container_width=True)
+                        render_plotly_chart(fig)
                     
                     elif chart_type == "Pie Chart" and pie_col and value_col:
                         # Aggregate data for pie chart
@@ -2456,7 +2749,7 @@ def main():
                                 customdata=pie_data['formatted']
                             )
                         
-                        st.plotly_chart(fig, use_container_width=True)
+                        render_plotly_chart(fig)
                         
                         # Show formatted values in table
                         st.subheader("Formatted Values")
@@ -2470,7 +2763,7 @@ def main():
                         else:
                             pie_data['formatted'] = pie_data[value_col].apply(lambda x: f"{x:,.{st.session_state.decimal_digits}f}")
                         
-                        st.dataframe(pie_data, use_container_width=True)
+                        st.dataframe(pie_data, width=WIDTH_STRETCH)
                 
                 except Exception as e:
                     st.error(f"Chart generation error: {str(e)}")
@@ -2608,7 +2901,7 @@ def main():
                                     group_column,
                                     result_currency_columns
                                 )
-                                st.dataframe(display_df, use_container_width=True)
+                                st.dataframe(display_df, width=WIDTH_STRETCH)
                             else:
                                 # Format with units in cells (traditional way)
                                 display_df = result_df.copy()
@@ -2625,10 +2918,10 @@ def main():
                                             display_columns.append(col)
                                         elif not any(c.endswith('_formatted') for c in display_df.columns if c.startswith(col)):
                                             display_columns.append(col)
-                                st.dataframe(display_df[display_columns], use_container_width=True)
+                                st.dataframe(display_df[display_columns], width=WIDTH_STRETCH)
                         else:
                             # Show raw results without formatting
-                            st.dataframe(result_df, use_container_width=True)
+                            st.dataframe(result_df, width=WIDTH_STRETCH)
                         
                         # FIXED: Export functionality for Group Analysis
                         st.subheader("💾 Export Results")
@@ -2832,7 +3125,7 @@ def main():
                                 if st.session_state.currency_display_mode == 'header':
                                     # Format with units in headers
                                     display_results = format_results_with_header_units(results, group_column)
-                                    st.dataframe(display_results, use_container_width=True)
+                                    st.dataframe(display_results, width=WIDTH_STRETCH)
                                 else:
                                     # Format with units in cells
                                     display_results = results.copy()
@@ -2840,9 +3133,9 @@ def main():
                                         display_results['formatted'] = display_results[agg_function].apply(
                                             lambda x: format_bdt_currency(x, display_mode='cell')
                                         )
-                                    st.dataframe(display_results, use_container_width=True)
+                                    st.dataframe(display_results, width=WIDTH_STRETCH)
                             else:
-                                st.dataframe(results, use_container_width=True)
+                                st.dataframe(results, width=WIDTH_STRETCH)
                             
                             # FIXED: Export options for Group Filter
                             st.subheader("💾 Export Results")
@@ -2947,7 +3240,7 @@ def main():
                     if not cleaned_df.empty:
                         st.session_state.current_df = cleaned_df
                         st.success(cleaning_message)
-                        st.dataframe(cleaned_df.head(st.session_state.page_size), use_container_width=True)
+                        st.dataframe(cleaned_df.head(st.session_state.page_size), width=WIDTH_STRETCH)
 
                         cleaning_export_data = export_dataframe_to_excel(
                             cleaned_df,
@@ -3030,7 +3323,7 @@ def main():
                         st.success(pivot_message)
                         st.dataframe(
                             pivot_result.head(st.session_state.page_size),
-                            use_container_width=True
+                            width=WIDTH_STRETCH
                         )
 
                         pivot_export_data = export_dataframe_to_excel(
@@ -3112,7 +3405,7 @@ def main():
                     if not enriched_df.empty:
                         st.session_state.current_df = enriched_df
                         st.success(enrichment_message)
-                        st.dataframe(enriched_df.head(st.session_state.page_size), use_container_width=True)
+                        st.dataframe(enriched_df.head(st.session_state.page_size), width=WIDTH_STRETCH)
 
                         enrichment_export_data = export_dataframe_to_excel(
                             enriched_df,
@@ -3201,7 +3494,7 @@ def main():
                     if not advanced_df.empty:
                         st.session_state.current_df = advanced_df
                         st.success(advanced_message)
-                        st.dataframe(advanced_df.head(st.session_state.page_size), use_container_width=True)
+                        st.dataframe(advanced_df.head(st.session_state.page_size), width=WIDTH_STRETCH)
 
                         advanced_export_data = export_dataframe_to_excel(
                             advanced_df,
@@ -3237,14 +3530,14 @@ def main():
                         st.metric("Missing Cells", metric_map.get("Total Missing Cells", 0))
 
                     st.markdown("**Overview**")
-                    st.dataframe(overview_df, use_container_width=True)
+                    st.dataframe(overview_df, width=WIDTH_STRETCH)
 
                     st.markdown("**Column Quality**")
-                    st.dataframe(column_quality_df, use_container_width=True)
+                    st.dataframe(column_quality_df, width=WIDTH_STRETCH)
 
                     if not numeric_summary_df.empty:
                         st.markdown("**Numeric Summary**")
-                        st.dataframe(numeric_summary_df, use_container_width=True)
+                        st.dataframe(numeric_summary_df, width=WIDTH_STRETCH)
 
                     quality_export_data = export_dataframe_to_excel(
                         column_quality_df,
@@ -3437,7 +3730,7 @@ def main():
                 # Data preview
                 st.subheader("Data Preview")
                 preview_rows = st.slider("Preview Rows", 5, 50, 10, key="preview_slider")
-                st.dataframe(df.head(preview_rows), use_container_width=True)
+                st.dataframe(df.head(preview_rows), width=WIDTH_STRETCH)
                 
                 # Generate and download section
                 st.subheader("Generate Export")
