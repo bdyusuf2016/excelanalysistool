@@ -2,6 +2,8 @@
 
 Advance Excel Analysis is a Streamlit app for fast, practical Excel and CSV analysis. It helps users inspect datasets, compare files, clean data, filter records, and export results without writing code.
 
+The app opens directly to the analysis workspace and does not require login.
+
 ## Features
 
 - Upload and analyze Excel and CSV files from the browser

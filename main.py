@@ -2,9 +2,6 @@ import os
 from datetime import datetime, timedelta
 from io import BytesIO
 import base64
-import hashlib
-import hmac
-import json
 import re
 import warnings
 
@@ -18,7 +15,6 @@ import plotly.express as px
 import plotly.graph_objects as go
 import seaborn as sns
 import streamlit as st
-from streamlit.errors import StreamlitSecretNotFoundError
 from plotly.subplots import make_subplots
 
 warnings.filterwarnings('ignore')
@@ -26,10 +22,6 @@ warnings.filterwarnings('ignore')
 WIDTH_STRETCH = "stretch"
 WIDTH_CONTENT = "content"
 PLOTLY_CHART_CONFIG = {}
-DEFAULT_LOGIN_USERS = {
-    "admin": {"password": "admin123", "role": "admin"},
-    "user": {"password": "user123", "role": "user"},
-}
 
 # Page configuration with enhanced settings
 st.set_page_config(
@@ -203,9 +195,6 @@ SESSION_STATE_DEFAULTS = {
     'lookup_result_matched_count': 0,
     'lookup_result_unmatched_count': 0,
     'combine_result_df': None,
-    'is_authenticated': False,
-    'auth_username': None,
-    'auth_role': None,
 }
 
 for state_key, default_value in SESSION_STATE_DEFAULTS.items():
@@ -731,151 +720,6 @@ def update_session_state_values(**kwargs):
     """Update one or more session state values together."""
     for key, value in kwargs.items():
         st.session_state[key] = value
-
-def hash_password(password):
-    """Hash a plain-text password with SHA-256."""
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
-
-def get_default_login_users():
-    """Return default bundled login users with hashed passwords."""
-    return {
-        username: {
-            "password_hash": hash_password(config["password"]),
-            "role": config["role"]
-        }
-        for username, config in DEFAULT_LOGIN_USERS.items()
-    }
-
-def get_streamlit_secrets():
-    """Safely return Streamlit secrets when configured, otherwise an empty dict."""
-    try:
-        return dict(st.secrets)
-    except StreamlitSecretNotFoundError:
-        return {}
-
-def parse_login_users(raw_value):
-    """Parse multi-user credentials from a JSON string or simple delimited string."""
-    if not raw_value:
-        return {}
-
-    parsed_users = {}
-
-    try:
-        data = json.loads(raw_value)
-        if isinstance(data, dict):
-            for username, config in data.items():
-                if isinstance(config, dict):
-                    password_hash = config.get("password_hash")
-                    plain_password = config.get("password")
-                    role = str(config.get("role", "user"))
-                    if password_hash or plain_password:
-                        parsed_users[str(username)] = {
-                            "password_hash": str(password_hash or hash_password(str(plain_password))),
-                            "role": role
-                        }
-            return parsed_users
-    except json.JSONDecodeError:
-        pass
-
-    for item in str(raw_value).split(","):
-        parts = [part.strip() for part in item.split(":")]
-        if len(parts) >= 2:
-            username = parts[0]
-            plain_password = parts[1]
-            role = parts[2] if len(parts) >= 3 and parts[2] else "user"
-            parsed_users[username] = {
-                "password_hash": hash_password(plain_password),
-                "role": role
-            }
-
-    return parsed_users
-
-def get_login_users():
-    """Resolve login users from Streamlit secrets or environment variables."""
-    secrets = get_streamlit_secrets()
-    configured_users = {}
-
-    secret_users = secrets.get("app_login_users")
-    env_users = os.getenv("APP_LOGIN_USERS")
-
-    if isinstance(secret_users, dict):
-        for username, config in secret_users.items():
-            if isinstance(config, dict):
-                password_hash = config.get("password_hash")
-                plain_password = config.get("password")
-                role = str(config.get("role", "user"))
-                if password_hash or plain_password:
-                    configured_users[str(username)] = {
-                        "password_hash": str(password_hash or hash_password(str(plain_password))),
-                        "role": role
-                    }
-    elif secret_users:
-        configured_users = parse_login_users(secret_users)
-    elif env_users:
-        configured_users = parse_login_users(env_users)
-
-    if configured_users:
-        return configured_users, False
-
-    return get_default_login_users(), True
-
-def verify_login(username, password):
-    """Verify a username/password pair and return auth details."""
-    login_users, _ = get_login_users()
-    normalized_username = username.strip()
-    user_config = login_users.get(normalized_username)
-
-    if not user_config:
-        return False, None
-
-    if hmac.compare_digest(hash_password(password), user_config["password_hash"]):
-        return True, {
-            "username": normalized_username,
-            "role": user_config["role"]
-        }
-
-    return False, None
-
-def render_login_screen():
-    """Render the login form and return True when authenticated."""
-    login_users, using_default_users = get_login_users()
-
-    login_col1, login_col2, login_col3 = st.columns([1, 1.2, 1])
-    with login_col2:
-        st.title("🔐 Login Required")
-        st.caption("Sign in to access the Excel analysis workspace.")
-
-        if using_default_users:
-            default_accounts = " | ".join(
-                f"`{username}` / `{config['password']}` ({config['role']})"
-                for username, config in DEFAULT_LOGIN_USERS.items()
-            )
-            st.warning(
-                f"Default accounts are active: {default_accounts}. "
-                "Set `APP_LOGIN_USERS` or `st.secrets['app_login_users']` to change them."
-            )
-        else:
-            st.caption(f"Configured users: {', '.join(sorted(login_users.keys()))}")
-
-        with st.form("login_form"):
-            username = st.text_input("Username")
-            password = st.text_input("Password", type="password")
-            submitted = st.form_submit_button("Login", type="primary")
-
-        if submitted:
-            is_valid, auth_details = verify_login(username, password)
-            if is_valid:
-                update_session_state_values(
-                    is_authenticated=True,
-                    auth_username=auth_details["username"],
-                    auth_role=auth_details["role"]
-                )
-                st.success("Login successful.")
-                st.rerun()
-            else:
-                st.error("Invalid username or password.")
-
-    return st.session_state.is_authenticated
 
 def render_dataframe_preview_and_excel_download(
     df,
@@ -1620,10 +1464,6 @@ def main():
     # Load CSS based on theme
     load_css(st.session_state.theme)
 
-    if not st.session_state.is_authenticated:
-        render_login_screen()
-        return
-    
     # Format current time based on selection
     if st.session_state.time_format == "12-hour":
         current_time = datetime.now().strftime("%Y-%m-%d %I:%M:%S %p")
@@ -1639,10 +1479,7 @@ def main():
         current_date = datetime.now().strftime("%Y-%m-%d")
     
     # Main Header
-    col1, col2, col3 = st.columns([1, 2, 1])
-    with col1:
-        st.caption(f"User: {st.session_state.auth_username}")
-        st.caption(f"Role: {st.session_state.auth_role}")
+    col1, col2, col3 = st.columns([0.25, 2.5, 0.25])
     with col2:
         st.title("📊 Professional Excel Analysis Tool")
         st.markdown(f"**Current Time**: {current_time} | **Date**: {current_date}")
@@ -1670,15 +1507,6 @@ def main():
                 mismatch checking, and quick file-based analysis.
                 """
             )
-    with col3:
-        if st.button("Logout", key="logout_button"):
-            update_session_state_values(
-                is_authenticated=False,
-                auth_username=None,
-                auth_role=None
-            )
-            st.rerun()
-    
     # Main Tabs
     tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11, tab12 = st.tabs([
         "📁 File Management", 
