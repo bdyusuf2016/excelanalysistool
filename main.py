@@ -1,7 +1,6 @@
 import os
 from datetime import datetime, timedelta
 from io import BytesIO
-import base64
 import re
 import warnings
 
@@ -22,6 +21,7 @@ warnings.filterwarnings('ignore')
 WIDTH_STRETCH = "stretch"
 WIDTH_CONTENT = "content"
 PLOTLY_CHART_CONFIG = {}
+DIRECT_DOWNLOAD_FALLBACK_MAX_BYTES = 2 * 1024 * 1024
 
 # Page configuration with enhanced settings
 st.set_page_config(
@@ -195,6 +195,8 @@ SESSION_STATE_DEFAULTS = {
     'lookup_result_matched_count': 0,
     'lookup_result_unmatched_count': 0,
     'combine_result_df': None,
+    'combine_export_data': None,
+    'combine_export_filename': None,
 }
 
 for state_key, default_value in SESSION_STATE_DEFAULTS.items():
@@ -211,10 +213,29 @@ DEVELOPER_INFO = {
     "release_date": "2025"
 }
 
-def format_dataframe_with_currency(df, currency_columns=None):
+def format_dataframe_with_currency(
+    df,
+    currency_columns=None,
+    show_symbol=None,
+    format_type=None,
+    decimal_digits=None,
+    digit_grouping=None,
+    display_mode=None
+):
     """Format entire dataframe with currency formatting based on user settings"""
     if currency_columns is None:
         currency_columns = []
+
+    if show_symbol is None:
+        show_symbol = st.session_state.show_currency_symbol
+    if format_type is None:
+        format_type = st.session_state.currency_format
+    if decimal_digits is None:
+        decimal_digits = st.session_state.decimal_digits
+    if digit_grouping is None:
+        digit_grouping = st.session_state.digit_grouping
+    if display_mode is None:
+        display_mode = st.session_state.currency_display_mode
     
     display_df = df.copy()
     
@@ -228,7 +249,7 @@ def format_dataframe_with_currency(df, currency_columns=None):
         elif col in currency_columns:
             cols_to_format.append(col)
     
-    if st.session_state.currency_display_mode == 'header':
+    if display_mode == 'header':
         # Format with units in headers
         formatted_columns = {}
         for col in cols_to_format:
@@ -236,10 +257,10 @@ def format_dataframe_with_currency(df, currency_columns=None):
             display_df[col] = display_df[col].apply(
                 lambda x: format_bdt_currency(
                     x, 
-                    st.session_state.show_currency_symbol,
-                    st.session_state.currency_format,
-                    st.session_state.decimal_digits,
-                    st.session_state.digit_grouping,
+                    show_symbol,
+                    format_type,
+                    decimal_digits,
+                    digit_grouping,
                     display_mode='header'
                 ) if pd.notna(x) else x
             )
@@ -248,7 +269,7 @@ def format_dataframe_with_currency(df, currency_columns=None):
             max_val = df[col].max() if len(df[col]) > 0 else 0
             
             # Add unit to column header
-            suffix = get_currency_header_suffix(st.session_state.currency_format, max_val)
+            suffix = get_currency_header_suffix(format_type, max_val)
             new_col_name = f"{col}{suffix}"
             formatted_columns[col] = new_col_name
         
@@ -261,10 +282,10 @@ def format_dataframe_with_currency(df, currency_columns=None):
             display_df[col] = display_df[col].apply(
                 lambda x: format_bdt_currency(
                     x, 
-                    st.session_state.show_currency_symbol,
-                    st.session_state.currency_format,
-                    st.session_state.decimal_digits,
-                    st.session_state.digit_grouping,
+                    show_symbol,
+                    format_type,
+                    decimal_digits,
+                    digit_grouping,
                     display_mode='cell'
                 )
             )
@@ -721,6 +742,223 @@ def update_session_state_values(**kwargs):
     for key, value in kwargs.items():
         st.session_state[key] = value
 
+def prepare_dataframe_for_streamlit_display(df):
+    """Make a safe preview copy for Streamlit when object columns contain mixed Python types."""
+    display_df = df.copy()
+
+    for col in display_df.columns:
+        series = display_df[col]
+
+        if not pd.api.types.is_object_dtype(series):
+            continue
+
+        non_null_values = [value for value in series.dropna().head(100).tolist()]
+        value_types = {type(value) for value in non_null_values}
+
+        has_mixed_types = len(value_types) > 1
+        has_datetime_objects = any(isinstance(value, (datetime, pd.Timestamp)) for value in non_null_values)
+
+        if has_mixed_types or has_datetime_objects:
+            display_df[col] = series.apply(lambda value: "" if pd.isna(value) else str(value))
+
+    return display_df
+
+@st.cache_data(show_spinner=False)
+def _build_excel_bytes(df, sheet_name):
+    """Build Excel bytes once per unique dataframe/sheet combination."""
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        df.to_excel(writer, sheet_name=sheet_name, index=False)
+
+    output.seek(0)
+    return output.getvalue()
+
+@st.cache_data(show_spinner=False)
+def _build_group_analysis_excel_bytes(
+    results_df,
+    group_column_name,
+    create_individual_sheets,
+    original_df,
+    currency_columns,
+    currency_format,
+    currency_display_mode,
+    show_currency_symbol,
+    decimal_digits,
+    digit_grouping
+):
+    """Build cached Excel bytes for group analysis exports."""
+    output = BytesIO()
+
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        results_df.to_excel(writer, sheet_name='Group Analysis Results', index=False)
+
+        formatted_df = format_results_with_header_units(
+            results_df,
+            results_df.columns[0],
+            currency_columns,
+            show_currency_symbol,
+            currency_format,
+            decimal_digits,
+            digit_grouping
+        )
+        formatted_df.to_excel(writer, sheet_name='Formatted Results', index=False)
+
+        if group_column_name in results_df.columns:
+            group_summary = results_df[[group_column_name]].copy()
+            group_summary['Row_Number'] = range(1, len(group_summary) + 1)
+            group_summary = group_summary[[group_column_name, 'Row_Number']]
+            group_summary.to_excel(writer, sheet_name='Group by Column', index=False)
+
+        if create_individual_sheets and original_df is not None and group_column_name in original_df.columns:
+            unique_groups = results_df[group_column_name].unique()
+            for group in unique_groups:
+                group_sheet_name = str(group)[:31]
+                group_sheet_name = re.sub(r'[\\/*?:\[\]]', '', group_sheet_name)
+                if not group_sheet_name:
+                    group_sheet_name = f"Group_{group}"
+
+                group_data = original_df[original_df[group_column_name] == group]
+                if not group_data.empty:
+                    formatted_group_data = format_dataframe_with_currency(
+                        group_data,
+                        currency_columns,
+                        show_currency_symbol,
+                        currency_format,
+                        decimal_digits,
+                        digit_grouping,
+                        currency_display_mode
+                    )
+                    formatted_group_data.to_excel(writer, sheet_name=group_sheet_name, index=False)
+
+        summary_df = pd.DataFrame({
+            'Metric': ['Total Groups', 'Analysis Time', 'Currency Format Used', 'Display Mode', 'Currency Symbol'],
+            'Value': [
+                len(results_df),
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                currency_format,
+                currency_display_mode,
+                '৳' if show_currency_symbol else 'None'
+            ]
+        })
+        summary_df.to_excel(writer, sheet_name='Summary', index=False)
+
+        numeric_cols = [
+            col for col in results_df.columns
+            if col != group_column_name and pd.api.types.is_numeric_dtype(results_df[col])
+        ]
+        if numeric_cols:
+            numeric_summary_df = pd.DataFrame([
+                {
+                    'Column': col,
+                    'Total': results_df[col].sum(),
+                    'Average': results_df[col].mean(),
+                    'Maximum': results_df[col].max(),
+                    'Minimum': results_df[col].min()
+                }
+                for col in numeric_cols
+            ])
+            numeric_summary_df.to_excel(writer, sheet_name='Numeric Summary', index=False)
+
+    output.seek(0)
+    return output.getvalue()
+
+@st.cache_data(show_spinner=False)
+def _build_group_filter_excel_bytes(
+    results,
+    group_column,
+    create_individual_sheets,
+    original_df,
+    currency_columns,
+    currency_format,
+    currency_display_mode,
+    show_currency_symbol,
+    decimal_digits,
+    digit_grouping
+):
+    """Build cached Excel bytes for group filter exports."""
+    output = BytesIO()
+
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        results.to_excel(writer, sheet_name='Original Results', index=False)
+
+        formatted_results = format_results_with_header_units(
+            results,
+            group_column,
+            currency_columns,
+            show_currency_symbol,
+            currency_format,
+            decimal_digits,
+            digit_grouping
+        )
+        formatted_results.to_excel(writer, sheet_name='Formatted Results', index=False)
+
+        if group_column in results.columns:
+            group_details = results[[group_column]].copy()
+            group_details['Sequence'] = range(1, len(group_details) + 1)
+            group_details['Export_Time'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            group_details = group_details[['Sequence', group_column, 'Export_Time']]
+            group_details.to_excel(writer, sheet_name='Group by Column', index=False)
+
+        if create_individual_sheets and original_df is not None and group_column in original_df.columns:
+            unique_groups = results[group_column].unique()
+            for group in unique_groups:
+                group_sheet_name = str(group)[:31]
+                group_sheet_name = re.sub(r'[\\/*?:\[\]]', '', group_sheet_name)
+                if not group_sheet_name:
+                    group_sheet_name = f"Group_{group}"
+
+                group_data = original_df[original_df[group_column] == group]
+                if not group_data.empty:
+                    formatted_group_data = format_dataframe_with_currency(
+                        group_data,
+                        currency_columns,
+                        show_currency_symbol,
+                        currency_format,
+                        decimal_digits,
+                        digit_grouping,
+                        currency_display_mode
+                    )
+                    formatted_group_data.to_excel(writer, sheet_name=group_sheet_name, index=False)
+
+        summary_df = pd.DataFrame({
+            'Analysis_Type': ['Group Filter Analysis'],
+            'Group_Column': [group_column],
+            'Total_Groups': [len(results)],
+            'Export_Time': [datetime.now().strftime("%Y-%m-%d %H:%M:%S")],
+            'Currency_Format': [currency_format],
+            'Currency_Symbol': ['৳' if show_currency_symbol else 'None'],
+            'Display_Mode': [currency_display_mode]
+        })
+        summary_df.to_excel(writer, sheet_name='Analysis Summary', index=False)
+
+    output.seek(0)
+    return output.getvalue()
+
+def render_excel_download_controls(export_data, file_name, download_label, download_key):
+    """Render Streamlit download button with a lightweight fallback for smaller files only."""
+    if not export_data:
+        return
+
+    st.download_button(
+        label=download_label,
+        data=export_data,
+        file_name=file_name,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=download_key
+    )
+
+    if len(export_data) <= DIRECT_DOWNLOAD_FALLBACK_MAX_BYTES:
+        import base64
+
+        encoded_file = base64.b64encode(export_data).decode("utf-8")
+        direct_download_html = f"""
+        <a href="data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,{encoded_file}"
+           download="{file_name}">
+           If the button does not work, click here to download the Excel file directly.
+        </a>
+        """
+        st.markdown(direct_download_html, unsafe_allow_html=True)
+
 def render_dataframe_preview_and_excel_download(
     df,
     sheet_name,
@@ -736,7 +974,8 @@ def render_dataframe_preview_and_excel_download(
     if preview_subheader:
         st.subheader(preview_subheader)
 
-    st.dataframe(df.head(st.session_state.page_size), width=WIDTH_STRETCH)
+    preview_df = prepare_dataframe_for_streamlit_display(df.head(st.session_state.page_size))
+    st.dataframe(preview_df, width=WIDTH_STRETCH)
 
     if download_subheader:
         st.subheader(download_subheader)
@@ -752,13 +991,7 @@ def render_dataframe_preview_and_excel_download(
         export_data = export_dataframe_to_excel(df, sheet_name, file_name)
 
     if export_data:
-        st.download_button(
-            label=download_label,
-            data=export_data,
-            file_name=file_name,
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key=download_key
-        )
+        render_excel_download_controls(export_data, file_name, download_label, download_key)
     elif not (generate_button_label and generate_button_key):
         st.error("Failed to generate export file")
 
@@ -1123,10 +1356,27 @@ def generate_data_quality_report(df):
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
 # Function to format results with currency units in headers
-def format_results_with_header_units(results_df, group_column, currency_columns=None):
+def format_results_with_header_units(
+    results_df,
+    group_column,
+    currency_columns=None,
+    show_symbol=None,
+    format_type=None,
+    decimal_digits=None,
+    digit_grouping=None
+):
     """Format results with currency units in column headers instead of cells"""
     if currency_columns is None:
         currency_columns = []
+
+    if show_symbol is None:
+        show_symbol = st.session_state.show_currency_symbol
+    if format_type is None:
+        format_type = st.session_state.currency_format
+    if decimal_digits is None:
+        decimal_digits = st.session_state.decimal_digits
+    if digit_grouping is None:
+        digit_grouping = st.session_state.digit_grouping
     
     display_df = results_df.copy()
     formatted_columns = {}
@@ -1142,10 +1392,10 @@ def format_results_with_header_units(results_df, group_column, currency_columns=
                 display_df[col] = results_df[col].apply(
                     lambda x: format_bdt_currency(
                         x, 
-                        st.session_state.show_currency_symbol,
-                        st.session_state.currency_format,
-                        st.session_state.decimal_digits,
-                        st.session_state.digit_grouping,
+                        show_symbol,
+                        format_type,
+                        decimal_digits,
+                        digit_grouping,
                         display_mode='header'
                     ) if pd.notna(x) else x
                 )
@@ -1154,7 +1404,7 @@ def format_results_with_header_units(results_df, group_column, currency_columns=
                 max_val = results_df[col].max() if len(results_df[col]) > 0 else 0
                 
                 # Add unit to column header
-                suffix = get_currency_header_suffix(st.session_state.currency_format, max_val)
+                suffix = get_currency_header_suffix(format_type, max_val)
                 new_col_name = f"{col}{suffix}"
                 formatted_columns[col] = new_col_name
     
@@ -1286,20 +1536,12 @@ def group_by_filter_analysis(df, group_column, filter_column, filter_operator, f
 def export_dataframe_to_excel(df, sheet_name="Data", file_name="export.xlsx"):
     """Export any dataframe to Excel format - FIXED VERSION"""
     try:
-        # Check if dataframe is empty
         if df.empty:
             st.error("Cannot export empty dataframe")
             return None
-            
-        output = BytesIO()
-        with pd.ExcelWriter(output, engine='openpyxl') as writer:
-            df.to_excel(writer, sheet_name=sheet_name, index=False)
-        
-        # Get the bytes data
-        output.seek(0)
-        excel_data = output.getvalue()
-        return excel_data
-        
+
+        return _build_excel_bytes(df, sheet_name)
+
     except Exception as e:
         st.error(f"Export error: {str(e)}")
         import traceback
@@ -1310,83 +1552,23 @@ def export_dataframe_to_excel(df, sheet_name="Data", file_name="export.xlsx"):
 def export_group_analysis_results(results_df, group_column_name="Group", analysis_name="group_analysis", create_individual_sheets=False, original_df=None, currency_columns=None):
     """Export group analysis results to Excel with currency formatting and Group by Column sheet - FIXED VERSION"""
     try:
-        # Check if dataframe is empty
         if results_df.empty:
             st.error("Cannot export empty dataframe")
             return None
-            
-        output = BytesIO()
-        
-        with pd.ExcelWriter(output, engine='openpyxl') as writer:
-            # Create main results sheet
-            results_df.to_excel(writer, sheet_name='Group Analysis Results', index=False)
-            
-            # Add formatted results sheet with header units
-            formatted_df = format_results_with_header_units(results_df, results_df.columns[0], currency_columns)
-            formatted_df.to_excel(writer, sheet_name='Formatted Results', index=False)
-            
-            # Add "Group by Column" sheet with detailed breakdown
-            if group_column_name in results_df.columns:
-                group_summary = results_df[[group_column_name]].copy()
-                group_summary['Row_Number'] = range(1, len(group_summary) + 1)
-                group_summary = group_summary[[group_column_name, 'Row_Number']]
-                group_summary.to_excel(writer, sheet_name='Group by Column', index=False)
-            
-            # Add individual sheets for each group if requested
-            if create_individual_sheets and original_df is not None and group_column_name in original_df.columns:
-                unique_groups = results_df[group_column_name].unique()
-                for group in unique_groups:
-                    # Create a valid sheet name (Excel sheet names have limitations)
-                    sheet_name = str(group)[:31]  # Excel sheet names max 31 chars
-                    sheet_name = re.sub(r'[\\/*?:\[\]]', '', sheet_name)  # Remove invalid characters
-                    if not sheet_name:
-                        sheet_name = f"Group_{group}"
-                    
-                    # Filter data for this specific group
-                    group_data = original_df[original_df[group_column_name] == group]
-                    if not group_data.empty:
-                        # Apply currency formatting to individual group sheets
-                        formatted_group_data = format_dataframe_with_currency(group_data, currency_columns)
-                        formatted_group_data.to_excel(writer, sheet_name=sheet_name, index=False)
-            
-            # Add summary statistics
-            summary_data = {
-                'Metric': ['Total Groups', 'Analysis Time', 'Currency Format Used', 'Display Mode', 'Currency Symbol'],
-                'Value': [
-                    len(results_df),
-                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    st.session_state.currency_format,
-                    st.session_state.currency_display_mode,
-                    '৳' if st.session_state.show_currency_symbol else 'None'
-                ]
-            }
-            summary_df = pd.DataFrame(summary_data)
-            summary_df.to_excel(writer, sheet_name='Summary', index=False)
-            
-            # Add numeric summary for each numeric column
-            numeric_cols = [col for col in results_df.columns 
-                          if col != group_column_name and 
-                          pd.api.types.is_numeric_dtype(results_df[col])]
-            
-            if numeric_cols:
-                numeric_summary_data = []
-                for col in numeric_cols:
-                    numeric_summary_data.append({
-                        'Column': col,
-                        'Total': results_df[col].sum(),
-                        'Average': results_df[col].mean(),
-                        'Maximum': results_df[col].max(),
-                        'Minimum': results_df[col].min()
-                    })
-                
-                numeric_summary_df = pd.DataFrame(numeric_summary_data)
-                numeric_summary_df.to_excel(writer, sheet_name='Numeric Summary', index=False)
-        
-        # FIX: Ensure proper handling of BytesIO object
-        output.seek(0)
-        excel_data = output.getvalue()
-        return excel_data
-    
+
+        return _build_group_analysis_excel_bytes(
+            results_df,
+            group_column_name,
+            create_individual_sheets,
+            original_df,
+            tuple(currency_columns or ()),
+            st.session_state.currency_format,
+            st.session_state.currency_display_mode,
+            st.session_state.show_currency_symbol,
+            st.session_state.decimal_digits,
+            st.session_state.digit_grouping
+        )
+
     except Exception as e:
         st.error(f"Export error: {str(e)}")
         import traceback
@@ -1401,59 +1583,19 @@ def export_group_filter_enhanced(results, group_column, analysis_name="group_fil
             st.error("Cannot export empty results")
             return None
 
-        output = BytesIO()
-        
-        with pd.ExcelWriter(output, engine='openpyxl') as writer:
-            # Sheet 1: Original Results
-            results.to_excel(writer, sheet_name='Original Results', index=False)
-            
-            # Sheet 2: Formatted Results
-            formatted_results = format_results_with_header_units(results, group_column, currency_columns)
-            formatted_results.to_excel(writer, sheet_name='Formatted Results', index=False)
-            
-            # Sheet 3: Group by Column
-            if group_column in results.columns:
-                group_details = results[[group_column]].copy()
-                group_details['Sequence'] = range(1, len(group_details) + 1)
-                group_details['Export_Time'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                group_details = group_details[['Sequence', group_column, 'Export_Time']]
-                group_details.to_excel(writer, sheet_name='Group by Column', index=False)
-            
-            # Add individual sheets for each group if requested
-            if create_individual_sheets and original_df is not None and group_column in original_df.columns:
-                unique_groups = results[group_column].unique()
-                for group in unique_groups:
-                    # Create a valid sheet name
-                    sheet_name = str(group)[:31]
-                    sheet_name = re.sub(r'[\\/*?:\[\]]', '', sheet_name)
-                    if not sheet_name:
-                        sheet_name = f"Group_{group}"
-                    
-                    # Filter data for this specific group
-                    group_data = original_df[original_df[group_column] == group]
-                    if not group_data.empty:
-                        # Apply currency formatting to individual group sheets
-                        formatted_group_data = format_dataframe_with_currency(group_data, currency_columns)
-                        formatted_group_data.to_excel(writer, sheet_name=sheet_name, index=False)
-            
-            # Sheet 4: Analysis Summary
-            summary_data = {
-                'Analysis_Type': ['Group Filter Analysis'],
-                'Group_Column': [group_column],
-                'Total_Groups': [len(results)],
-                'Export_Time': [datetime.now().strftime("%Y-%m-%d %H:%M:%S")],
-                'Currency_Format': [st.session_state.currency_format],
-                'Currency_Symbol': ['৳' if st.session_state.show_currency_symbol else 'None'],
-                'Display_Mode': [st.session_state.currency_display_mode]
-            }
-            summary_df = pd.DataFrame(summary_data)
-            summary_df.to_excel(writer, sheet_name='Analysis Summary', index=False)
-        
-        # FIX: Ensure proper handling of BytesIO object
-        output.seek(0)
-        excel_data = output.getvalue()
-        return excel_data
-    
+        return _build_group_filter_excel_bytes(
+            results,
+            group_column,
+            create_individual_sheets,
+            original_df,
+            tuple(currency_columns or ()),
+            st.session_state.currency_format,
+            st.session_state.currency_display_mode,
+            st.session_state.show_currency_symbol,
+            st.session_state.decimal_digits,
+            st.session_state.digit_grouping
+        )
+
     except Exception as e:
         st.error(f"Export error: {str(e)}")
         import traceback
@@ -1911,7 +2053,12 @@ def main():
                             st.dataframe(missing_display, width=WIDTH_STRETCH)
                             excel_bytes = export_dataframe_to_excel(missing_display, sheet_name='Missing_in_File1', file_name=f"missing_in_file1_{file2}.xlsx")
                             if excel_bytes:
-                                st.download_button("Download Missing in File 1 (Excel)", data=excel_bytes, file_name=f"missing_in_file1_{file2}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                                render_excel_download_controls(
+                                    excel_bytes,
+                                    f"missing_in_file1_{file2}.xlsx",
+                                    "Download Missing in File 1 (Excel)",
+                                    "download_missing_in_file1_excel"
+                                )
                         elif compare_type == "missing_in_file2":
                             result = df1.merge(df2, on=compare_columns, how='left', indicator=True)
                             missing = result[result['_merge'] == 'left_only']
@@ -1924,7 +2071,12 @@ def main():
                             st.dataframe(missing_display, width=WIDTH_STRETCH)
                             excel_bytes = export_dataframe_to_excel(missing_display, sheet_name='Missing_in_File2', file_name=f"missing_in_file2_{file1}.xlsx")
                             if excel_bytes:
-                                st.download_button("Download Missing in File 2 (Excel)", data=excel_bytes, file_name=f"missing_in_file2_{file1}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                                render_excel_download_controls(
+                                    excel_bytes,
+                                    f"missing_in_file2_{file1}.xlsx",
+                                    "Download Missing in File 2 (Excel)",
+                                    "download_missing_in_file2_excel"
+                                )
                         else:
                             result_df, message = enhanced_compare_dataframes(
                                 df1, df2, compare_type, compare_columns
@@ -2241,9 +2393,17 @@ def main():
                     
                     if not combined_df.empty:
                         st.session_state.current_df = combined_df
-                        update_session_state_values(combine_result_df=combined_df)
+                        update_session_state_values(
+                            combine_result_df=combined_df,
+                            combine_export_data=None,
+                            combine_export_filename=None
+                        )
                     else:
-                        update_session_state_values(combine_result_df=None)
+                        update_session_state_values(
+                            combine_result_df=None,
+                            combine_export_data=None,
+                            combine_export_filename=None
+                        )
                         st.error("Failed to combine files")
 
                 if st.session_state.combine_result_df is not None:
@@ -2257,15 +2417,40 @@ def main():
                     )
 
                     if selected_combine_output_columns:
-                        render_dataframe_preview_and_excel_download(
-                            combined_df,
-                            "Combined_Data",
-                            "combined_data",
-                            "📥 Download Excel File",
-                            "download_combined_excel",
-                            download_subheader="📥 Download Combined Data"
+                        combined_preview_df = prepare_dataframe_for_streamlit_display(
+                            combined_df.head(st.session_state.page_size)
                         )
+                        st.dataframe(combined_preview_df, width=WIDTH_STRETCH)
+                        st.subheader("📥 Download Combined Data")
+
+                        if st.button("Generate Combined Excel File", key="generate_combined_excel"):
+                            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+                            export_file_name = f"combined_data_{timestamp}.xlsx"
+                            export_data = export_dataframe_to_excel(
+                                combined_df,
+                                sheet_name="Combined_Data",
+                                file_name=export_file_name
+                            )
+
+                            if export_data:
+                                update_session_state_values(
+                                    combine_export_data=export_data,
+                                    combine_export_filename=export_file_name
+                                )
+
+                        if st.session_state.combine_export_data:
+                            st.success("✅ Combined Excel file generated successfully.")
+                            render_excel_download_controls(
+                                st.session_state.combine_export_data,
+                                st.session_state.combine_export_filename or "combined_data.xlsx",
+                                "📥 Download Excel File",
+                                "download_combined_excel"
+                            )
                     else:
+                        update_session_state_values(
+                            combine_export_data=None,
+                            combine_export_filename=None
+                        )
                         st.warning("Select at least one output column.")
             else:
                 st.warning("Please select at least 2 files to combine")
@@ -3077,12 +3262,11 @@ def main():
                         )
 
                         if cleaning_export_data:
-                            st.download_button(
-                                label="Download Cleaned Data (Excel)",
-                                data=cleaning_export_data,
-                                file_name=f"cleaned_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
-                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                key="download_cleaned_data_excel"
+                            render_excel_download_controls(
+                                cleaning_export_data,
+                                f"cleaned_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+                                "Download Cleaned Data (Excel)",
+                                "download_cleaned_data_excel"
                             )
                     else:
                         st.warning(cleaning_message)
@@ -3161,12 +3345,11 @@ def main():
                         )
 
                         if pivot_export_data:
-                            st.download_button(
-                                label="Download Pivot Table (Excel)",
-                                data=pivot_export_data,
-                                file_name=f"pivot_table_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
-                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                key="download_pivot_table_excel"
+                            render_excel_download_controls(
+                                pivot_export_data,
+                                f"pivot_table_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+                                "Download Pivot Table (Excel)",
+                                "download_pivot_table_excel"
                             )
                     else:
                         st.warning(pivot_message)
@@ -3242,12 +3425,11 @@ def main():
                         )
 
                         if enrichment_export_data:
-                            st.download_button(
-                                label="Download Enriched Data (Excel)",
-                                data=enrichment_export_data,
-                                file_name=f"enriched_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
-                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                key="download_enriched_data_excel"
+                            render_excel_download_controls(
+                                enrichment_export_data,
+                                f"enriched_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+                                "Download Enriched Data (Excel)",
+                                "download_enriched_data_excel"
                             )
                     else:
                         st.warning(enrichment_message)
@@ -3331,12 +3513,11 @@ def main():
                         )
 
                         if advanced_export_data:
-                            st.download_button(
-                                label="Download Advanced Result (Excel)",
-                                data=advanced_export_data,
-                                file_name=f"advanced_operation_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
-                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                key="download_advanced_operation_excel"
+                            render_excel_download_controls(
+                                advanced_export_data,
+                                f"advanced_operation_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+                                "Download Advanced Result (Excel)",
+                                "download_advanced_operation_excel"
                             )
                     else:
                         st.warning(advanced_message)
@@ -3374,12 +3555,11 @@ def main():
                     )
 
                     if quality_export_data:
-                        st.download_button(
-                            label="Download Column Quality Report (Excel)",
-                            data=quality_export_data,
-                            file_name=f"data_quality_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            key="download_data_quality_excel"
+                        render_excel_download_controls(
+                            quality_export_data,
+                            f"data_quality_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx",
+                            "Download Column Quality Report (Excel)",
+                            "download_data_quality_excel"
                         )
         
         else:
