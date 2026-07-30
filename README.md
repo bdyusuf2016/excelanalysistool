@@ -12,6 +12,7 @@ The app opens directly to the analysis workspace and does not require login.
 - Generate summaries for numeric and grouped analysis
 - Visualize data with charts and interactive plots
 - Export processed results back to Excel or CSV
+- Faster export and download flow with cached Excel generation for repeated exports
 
 ## Use Cases
 
@@ -40,6 +41,11 @@ streamlit run main.py
 
 - Python 3.12 recommended for Streamlit Community Cloud
 - Dependencies are listed in `requirements.txt`
+
+## Performance Note
+
+- Excel export generation is optimized for faster repeated downloads
+- Large files avoid unnecessary extra browser-side encoding to keep downloads responsive
 
 ## Main Files
 

@@ -1683,23 +1683,80 @@ def main():
                 for uploaded_file in uploaded_files:
                     try:
                         if uploaded_file.name.endswith('.csv'):
-                            df = pd.read_csv(uploaded_file)
+                            # CSV files are loaded directly
+                            if not any(f['name'] == uploaded_file.name for f in st.session_state.df_list):
+                                uploaded_file.seek(0)
+                                df = pd.read_csv(uploaded_file)
+                                file_info = {
+                                    'name': uploaded_file.name,
+                                    'dataframe': df,
+                                    'upload_time': datetime.now()
+                                }
+                                st.session_state.df_list.append(file_info)
+                                st.success(f"✅ {uploaded_file.name} loaded successfully!")
+                                st.session_state.current_df = df
                         else:
-                            df = pd.read_excel(uploaded_file)
-                        
-                        # Store in session state
-                        file_info = {
-                            'name': uploaded_file.name,
-                            'dataframe': df,
-                            'upload_time': datetime.now()
-                        }
-                        
-                        # Check if file already exists
-                        if not any(f['name'] == uploaded_file.name for f in st.session_state.df_list):
-                            st.session_state.df_list.append(file_info)
-                            st.success(f"✅ {uploaded_file.name} loaded successfully!")
-                            st.session_state.current_df = df
-                        
+                            # Excel files: inspect sheet names first
+                            uploaded_file.seek(0)
+                            xl = pd.ExcelFile(uploaded_file)
+                            sheets = xl.sheet_names
+                            
+                            if len(sheets) == 1:
+                                # Only one sheet: load it automatically
+                                sheet_name = sheets[0]
+                                if not any(f['name'] == uploaded_file.name for f in st.session_state.df_list):
+                                    df = xl.parse(sheet_name)
+                                    file_info = {
+                                        'name': uploaded_file.name,
+                                        'dataframe': df,
+                                        'upload_time': datetime.now()
+                                    }
+                                    st.session_state.df_list.append(file_info)
+                                    st.success(f"✅ {uploaded_file.name} loaded successfully!")
+                                    st.session_state.current_df = df
+                            else:
+                                # Multiple sheets: let user select which sheet to load
+                                st.info(f"📂 **{uploaded_file.name}** contains {len(sheets)} sheets.")
+                                
+                                # Show which sheets are already loaded from this file
+                                loaded_sheets = []
+                                for f in st.session_state.df_list:
+                                    if f['name'].startswith(uploaded_file.name + " (") and f['name'].endswith(")"):
+                                        sh_name = f['name'][len(uploaded_file.name) + 2 : -1]
+                                        loaded_sheets.append(sh_name)
+                                
+                                if loaded_sheets:
+                                    st.caption(f"Currently loaded: {', '.join(loaded_sheets)}")
+                                
+                                col_sel, col_btn = st.columns([2, 1], vertical_alignment="bottom")
+                                with col_sel:
+                                    selected_sheet = st.selectbox(
+                                        "Select Sheet",
+                                        sheets,
+                                        key=f"sheet_select_{uploaded_file.name}"
+                                    )
+                                with col_btn:
+                                    load_btn = st.button(
+                                        "Load Sheet",
+                                        key=f"load_sheet_{uploaded_file.name}_{selected_sheet}"
+                                    )
+                                
+                                if load_btn:
+                                    full_name = f"{uploaded_file.name} ({selected_sheet})"
+                                    if any(f['name'] == full_name for f in st.session_state.df_list):
+                                        st.warning(f"⚠️ {full_name} is already loaded!")
+                                    else:
+                                        with st.spinner(f"Loading {selected_sheet}..."):
+                                            df = xl.parse(selected_sheet)
+                                            file_info = {
+                                                'name': full_name,
+                                                'dataframe': df,
+                                                'upload_time': datetime.now()
+                                            }
+                                            st.session_state.df_list.append(file_info)
+                                            st.success(f"✅ {full_name} loaded successfully!")
+                                            st.session_state.current_df = df
+                                            st.rerun()
                     except Exception as e:
                         st.error(f"Error loading {uploaded_file.name}: {str(e)}")
         
