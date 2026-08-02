@@ -169,6 +169,9 @@ def load_css(theme='light'):
 SESSION_STATE_DEFAULTS = {
     'df_list': [],
     'current_df': None,
+    'full_current_df': None,
+    'selected_workspace_cols': [],
+    'reset_workspace_cols': False,
     'theme': 'light',
     'active_filters': [],
     'time_format': '12-hour',
@@ -197,11 +200,19 @@ SESSION_STATE_DEFAULTS = {
     'combine_result_df': None,
     'combine_export_data': None,
     'combine_export_filename': None,
+    'string_agg_results': None,
+    'export_data_string_agg': None,
+    'export_filename_string_agg': None,
 }
 
 for state_key, default_value in SESSION_STATE_DEFAULTS.items():
     if state_key not in st.session_state:
         st.session_state[state_key] = default_value
+
+def set_current_df(df):
+    st.session_state.full_current_df = df
+    st.session_state.current_df = df
+    st.session_state.reset_workspace_cols = True
 
 # Developer Information
 DEVELOPER_INFO = {
@@ -1532,6 +1543,253 @@ def group_by_filter_analysis(df, group_column, filter_column, filter_operator, f
         st.error(f"Group filter analysis error: {str(e)}")
         return pd.DataFrame()
 
+# Group by String Aggregation Function
+def group_by_string_aggregation(
+    df, 
+    group_column, 
+    filter_column, 
+    filter_operator, 
+    filter_value, 
+    target_columns, 
+    delimiter=", ", 
+    deduplicate=True, 
+    sort_values=True, 
+    clean_empty=True, 
+    agg_mode="Separate Columns", 
+    prefixes=None, 
+    suffixes=None, 
+    combine_sequence="Row-by-Row",
+    enable_nested=False,
+    nested_value_col=None,
+    nested_group_col=None,
+    nested_val_prefix="",
+    nested_val_suffix="",
+    nested_grp_prefix="",
+    nested_grp_suffix=""
+):
+    """Perform group by with optional filtering and string aggregation (concatenation) on multiple columns"""
+    try:
+        temp_df = df.copy()
+        
+        def format_value_with_date_check(x):
+            if pd.isna(x):
+                return ""
+            
+            # Try to convert string representations of date/datetime
+            val_as_dt = x
+            if isinstance(x, str) and len(x.strip()) >= 8:
+                try:
+                    parsed_val = pd.to_datetime(x)
+                    if not isinstance(parsed_val, str):
+                        val_as_dt = parsed_val
+                except:
+                    pass
+            
+            if isinstance(val_as_dt, (datetime, pd.Timestamp)) or hasattr(val_as_dt, 'strftime'):
+                delim = "-" if "-" in str(x) or st.session_state.date_format == "YYYY-MM-DD" else "/"
+                if st.session_state.date_format == "DD/MM/YYYY":
+                    return val_as_dt.strftime(f"%d{delim}%m{delim}%Y")
+                elif st.session_state.date_format == "MM/DD/YYYY":
+                    return val_as_dt.strftime(f"%m{delim}%d{delim}%Y")
+                else:
+                    return val_as_dt.strftime("%Y-%m-%d")
+            return str(x)
+            
+        def process_series(series):
+            return series.apply(format_value_with_date_check)
+        
+        # Apply filter on the filter_column if operator is not "No Filter"
+        if filter_operator != "No Filter":
+            filter_mask = pd.Series([True] * len(temp_df))
+            
+            if pd.api.types.is_numeric_dtype(temp_df[filter_column]) and filter_operator in ['equals', 'not_equals', 'greater_than', 'less_than', 'greater_equal', 'less_equal', 'between']:
+                if filter_operator == 'equals':
+                    filter_mask &= (temp_df[filter_column] == filter_value)
+                elif filter_operator == 'not_equals':
+                    filter_mask &= (temp_df[filter_column] != filter_value)
+                elif filter_operator == 'greater_than':
+                    filter_mask &= (temp_df[filter_column] > filter_value)
+                elif filter_operator == 'less_than':
+                    filter_mask &= (temp_df[filter_column] < filter_value)
+                elif filter_operator == 'greater_equal':
+                    filter_mask &= (temp_df[filter_column] >= filter_value)
+                elif filter_operator == 'less_equal':
+                    filter_mask &= (temp_df[filter_column] <= filter_value)
+                elif filter_operator == 'between':
+                    filter_mask &= (temp_df[filter_column] >= filter_value[0]) & (temp_df[filter_column] <= filter_value[1])
+            else:
+                if filter_operator == 'equals':
+                    filter_mask &= (temp_df[filter_column] == filter_value)
+                elif filter_operator == 'not_equals':
+                    filter_mask &= (temp_df[filter_column] != filter_value)
+                elif filter_operator == 'contains':
+                    filter_mask &= temp_df[filter_column].astype(str).str.contains(filter_value, case=False, na=False)
+                elif filter_operator == 'not_contains':
+                    filter_mask &= ~temp_df[filter_column].astype(str).str.contains(filter_value, case=False, na=False)
+                elif filter_operator == 'starts_with':
+                    filter_mask &= temp_df[filter_column].astype(str).str.startswith(filter_value)
+                elif filter_operator == 'ends_with':
+                    filter_mask &= temp_df[filter_column].astype(str).str.endswith(filter_value)
+                elif filter_operator == 'in_list':
+                    filter_mask &= temp_df[filter_column].isin(filter_value)
+            
+            temp_df = temp_df[filter_mask]
+        
+        if temp_df.empty:
+            return pd.DataFrame()
+            
+        # Support single string as well by wrapping it
+        if isinstance(target_columns, str):
+            target_columns = [target_columns]
+            
+        if prefixes is None:
+            prefixes = {}
+        if suffixes is None:
+            suffixes = {}
+            
+        if agg_mode == "Single Combined List":
+            if enable_nested and nested_value_col and nested_group_col:
+                def combine_nested_values(group_df):
+                    sub_lists = []
+                    unique_dates = group_df[nested_group_col].dropna()
+                    if deduplicate:
+                        unique_dates = list(dict.fromkeys(unique_dates))
+                    else:
+                        unique_dates = unique_dates.tolist()
+                        
+                    for date_val in unique_dates:
+                        date_rows = group_df[group_df[nested_group_col] == date_val]
+                        
+                        vals_series = process_series(date_rows[nested_value_col])
+                        vals = vals_series[vals_series != ""]
+                        
+                        if clean_empty:
+                            vals = vals.str.strip()
+                            vals = vals[vals != ""]
+                        if deduplicate:
+                            vals = pd.Series(vals.unique())
+                        if sort_values:
+                            vals = vals.sort_values()
+                            
+                        formatted_vals = [f"{nested_val_prefix}{v}{nested_val_suffix}" for v in vals]
+                        
+                        formatted_grp_series = process_series(pd.Series([date_val]))
+                        formatted_grp_val = formatted_grp_series.iloc[0]
+                        formatted_grp = f"{nested_grp_prefix}{formatted_grp_val}{nested_grp_suffix}"
+                        
+                        combined_sub = formatted_vals + [formatted_grp]
+                        sub_lists.extend(combined_sub)
+                        
+                    return delimiter.join(sub_lists)
+                    
+                result = temp_df.groupby(group_column).apply(combine_nested_values).reset_index(name="Combined_List")
+                return result
+            else:
+                # For each target column, apply prefix and suffix to the non-null values
+                temp_df_cols = temp_df[[group_column] + target_columns].copy()
+                for col in target_columns:
+                    prefix = prefixes.get(col, "")
+                    suffix = suffixes.get(col, "")
+                    formatted_col = process_series(temp_df_cols[col])
+                    temp_df_cols[col] = formatted_col.apply(
+                        lambda x: f"{prefix}{str(x).strip()}{suffix}" if x != "" else np.nan
+                    )
+                
+                def combine_group_values(group_df):
+                    all_vals = []
+                    if combine_sequence == "Row-by-Row":
+                        for _, row in group_df.iterrows():
+                            for col in target_columns:
+                                val = row[col]
+                                if pd.notna(val):
+                                    all_vals.append(str(val))
+                    else:  # Column-by-Column
+                        for col in target_columns:
+                            vals = group_df[col].dropna()
+                            all_vals.extend(vals.tolist())
+                    
+                    # Clean and process
+                    if clean_empty:
+                        all_vals = [v for v in all_vals if v.strip() != ""]
+                    if deduplicate:
+                        all_vals = list(dict.fromkeys(all_vals))
+                    if sort_values:
+                        all_vals = sorted(all_vals)
+                    return delimiter.join(all_vals)
+                    
+                result = temp_df_cols.groupby(group_column).apply(combine_group_values).reset_index(name="Combined_List")
+                return result
+            
+        else:  # Separate Columns mode
+            # Define aggregator function
+            def agg_strings(series):
+                formatted_series = process_series(series)
+                vals = formatted_series[formatted_series != ""]
+                if clean_empty:
+                    vals = vals.str.strip()
+                    vals = vals[vals != ""]
+                if deduplicate:
+                    vals = pd.Series(vals.unique())
+                if sort_values:
+                    vals = vals.sort_values()
+                return delimiter.join(vals)
+                
+            agg_dict = {col: agg_strings for col in target_columns}
+            result = temp_df.groupby(group_column).agg(agg_dict).reset_index()
+            
+            # Rename columns to reflect aggregation
+            rename_dict = {col: f"Concatenated_{col}" for col in target_columns}
+            result = result.rename(columns=rename_dict)
+            return result
+        
+    except Exception as e:
+        st.error(f"Group string aggregation error: {str(e)}")
+        return pd.DataFrame()
+
+# Build Excel bytes for string aggregation export
+def _build_string_agg_excel_bytes(results, group_column, target_columns, create_individual_sheets, original_df):
+    """Build cached Excel bytes for string aggregation exports."""
+    try:
+        output = BytesIO()
+        with pd.ExcelWriter(output, engine='openpyxl') as writer:
+            results.to_excel(writer, sheet_name='Aggregation Results', index=False)
+            
+            if group_column in results.columns:
+                group_details = results[[group_column]].copy()
+                group_details['Sequence'] = range(1, len(group_details) + 1)
+                group_details['Export_Time'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                group_details = group_details[['Sequence', group_column, 'Export_Time']]
+                group_details.to_excel(writer, sheet_name='Group by Column', index=False)
+                
+            if create_individual_sheets and original_df is not None and group_column in original_df.columns:
+                unique_groups = results[group_column].unique()
+                for group in unique_groups:
+                    group_sheet_name = str(group)[:31]
+                    group_sheet_name = re.sub(r'[\\/*?:\[\]]', '', group_sheet_name)
+                    if not group_sheet_name:
+                        group_sheet_name = f"Group_{group}"
+                        
+                    group_data = original_df[original_df[group_column] == group]
+                    if not group_data.empty:
+                        group_data.to_excel(writer, sheet_name=group_sheet_name, index=False)
+                        
+            # Format target columns for display
+            target_cols_str = ", ".join(target_columns) if isinstance(target_columns, list) else target_columns
+            summary_df = pd.DataFrame({
+                'Analysis_Type': ['Group By String Aggregation'],
+                'Group_Column': [group_column],
+                'Target_Columns': [target_cols_str],
+                'Total_Groups': [len(results)],
+                'Export_Time': [datetime.now().strftime("%Y-%m-%d %H:%M:%S")]
+            })
+            summary_df.to_excel(writer, sheet_name='Analysis Summary', index=False)
+            
+        output.seek(0)
+        return output.getvalue()
+    except Exception as e:
+        st.error(f"Excel build error: {str(e)}")
+        return None
+
 # FIXED: Enhanced export function for any dataframe
 def export_dataframe_to_excel(df, sheet_name="Data", file_name="export.xlsx"):
     """Export any dataframe to Excel format - FIXED VERSION"""
@@ -1606,6 +1864,47 @@ def main():
     # Load CSS based on theme
     load_css(st.session_state.theme)
 
+    # Sidebar Global Column Selector
+    if st.session_state.full_current_df is not None:
+        all_cols = list(st.session_state.full_current_df.columns)
+        
+        # If reset is flagged or selected list is empty/invalid, reset to all
+        if st.session_state.reset_workspace_cols or not st.session_state.selected_workspace_cols or any(col not in all_cols for col in st.session_state.selected_workspace_cols):
+            st.session_state.selected_workspace_cols = all_cols
+            st.session_state.reset_workspace_cols = False
+            
+        with st.sidebar:
+            st.markdown("### 🎛️ Workspace Columns")
+            st.caption("Select columns of the active file to keep in your workspace. Unchecked columns will be filtered out globally across all tabs.")
+            
+            # Select all/none helper buttons
+            col_sel_all, col_sel_none = st.columns(2)
+            with col_sel_all:
+                if st.button("Select All", key="workspace_col_all"):
+                    st.session_state.selected_workspace_cols = all_cols
+                    st.rerun()
+            with col_sel_none:
+                if st.button("Clear All", key="workspace_col_none"):
+                    st.session_state.selected_workspace_cols = [all_cols[0]] if all_cols else []
+                    st.rerun()
+                    
+            selected_cols = st.multiselect(
+                "Keep Columns",
+                options=all_cols,
+                default=st.session_state.selected_workspace_cols,
+                key="workspace_columns_selection"
+            )
+            
+            # Update selection in state
+            st.session_state.selected_workspace_cols = selected_cols
+            
+            # Apply column selection
+            if selected_cols:
+                st.session_state.current_df = st.session_state.full_current_df[selected_cols]
+            else:
+                st.session_state.current_df = st.session_state.full_current_df.copy()
+                st.warning("⚠️ Select at least one column. Showing all by default.")
+
     # Format current time based on selection
     if st.session_state.time_format == "12-hour":
         current_time = datetime.now().strftime("%Y-%m-%d %I:%M:%S %p")
@@ -1650,7 +1949,7 @@ def main():
                 """
             )
     # Main Tabs
-    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11, tab12 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11, tab12, tab13 = st.tabs([
         "📁 File Management", 
         "🔍 Advanced Filter", 
         "🔄 Compare Files", 
@@ -1660,6 +1959,7 @@ def main():
         "📊 Visualization",
         "📈 Group Analysis",
         "🎯 Group by Filter",
+        "🔗 String Aggregation",
         "⚙️ Data Processing",
         "🛠️ App Settings",
         "💾 Export Data"
@@ -1694,7 +1994,7 @@ def main():
                                 }
                                 st.session_state.df_list.append(file_info)
                                 st.success(f"✅ {uploaded_file.name} loaded successfully!")
-                                st.session_state.current_df = df
+                                set_current_df(df)
                         else:
                             # Excel files: inspect sheet names first
                             uploaded_file.seek(0)
@@ -1713,7 +2013,7 @@ def main():
                                     }
                                     st.session_state.df_list.append(file_info)
                                     st.success(f"✅ {uploaded_file.name} loaded successfully!")
-                                    st.session_state.current_df = df
+                                    set_current_df(df)
                             else:
                                 # Multiple sheets: let user select which sheet to load
                                 st.info(f"📂 **{uploaded_file.name}** contains {len(sheets)} sheets.")
@@ -1755,7 +2055,7 @@ def main():
                                             }
                                             st.session_state.df_list.append(file_info)
                                             st.success(f"✅ {full_name} loaded successfully!")
-                                            st.session_state.current_df = df
+                                            set_current_df(df)
                                             st.rerun()
                     except Exception as e:
                         st.error(f"Error loading {uploaded_file.name}: {str(e)}")
@@ -1769,7 +2069,7 @@ def main():
                         st.write(f"**{file_info['name']}** ({file_info['dataframe'].shape[0]} rows × {file_info['dataframe'].shape[1]} columns)")
                     with col_b:
                         if st.button("📊 View", key=f"view_{i}"):
-                            st.session_state.current_df = file_info['dataframe']
+                            set_current_df(file_info['dataframe'])
                             st.success(f"✅ Now viewing: {file_info['name']}")
                     with col_c:
                         if st.button("🗑️ Remove", key=f"remove_{i}"):
@@ -1908,13 +2208,13 @@ def main():
                 with col1:
                     if st.button("Apply All Filters", type="primary"):
                         filtered_df = advanced_filter_dataframe(df, st.session_state.active_filters)
-                        st.session_state.current_df = filtered_df
+                        set_current_df(filtered_df)
                         st.success(f"✅ Filters applied! Result: {len(filtered_df)} rows")
                 
                 with col2:
                     if st.button("Clear All Filters"):
                         st.session_state.active_filters = []
-                        st.session_state.current_df = df
+                        set_current_df(df)
                         st.success("All filters cleared!")
                 
                 # Show filtered data with download option
@@ -1988,7 +2288,7 @@ def main():
                             )
 
                             if not common_rows_df.empty:
-                                st.session_state.current_df = common_rows_df
+                                set_current_df(common_rows_df)
                                 update_session_state_values(
                                     multi_common_rows_result=common_rows_df,
                                     multi_common_rows_message=common_rows_message
@@ -2140,7 +2440,7 @@ def main():
                             )
                             
                             if not result_df.empty:
-                                st.session_state.current_df = result_df
+                                set_current_df(result_df)
                                 update_session_state_values(
                                     compare_result_df=result_df,
                                     compare_result_message=message
@@ -2259,7 +2559,7 @@ def main():
                         )
 
                         if not enriched_child_df.empty:
-                            st.session_state.current_df = enriched_child_df
+                            set_current_df(enriched_child_df)
                             update_session_state_values(
                                 lookup_result_df=enriched_child_df,
                                 lookup_result_message=lookup_message,
@@ -2361,7 +2661,7 @@ def main():
                                 merged_df = pd.DataFrame()
                         
                         if not merged_df.empty:
-                            st.session_state.current_df = merged_df
+                            set_current_df(merged_df)
                             update_session_state_values(merge_result_df=merged_df)
                         else:
                             update_session_state_values(merge_result_df=None)
@@ -2449,7 +2749,7 @@ def main():
                     combined_df = combine_excel_files(file_list)
                     
                     if not combined_df.empty:
-                        st.session_state.current_df = combined_df
+                        set_current_df(combined_df)
                         update_session_state_values(
                             combine_result_df=combined_df,
                             combine_export_data=None,
@@ -2647,7 +2947,7 @@ def main():
                             )
                         )
                     
-                    st.session_state.current_df = df
+                    set_current_df(df)
                     st.success("BDT format applied successfully!")
                     st.rerun()
             else:
@@ -3243,8 +3543,277 @@ def main():
         else:
             st.info("Please load data first")
 
-    # Tab 10: Data Processing
+    # Tab 10: String Aggregation
     with tab10:
+        st.header("🔗 Group By & String Aggregation")
+        
+        if st.session_state.current_df is not None:
+            df = st.session_state.current_df
+            
+            st.info("""
+            **Group By + String Aggregation Feature**: 
+            - Group by one column (e.g., Department, Category)
+            - Apply filter criteria on another column (optional)
+            - Concatenate data from another column using a custom delimiter (e.g., Name, ID)
+            """)
+            
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                st.subheader("Group & Target Configuration")
+                
+                group_column = st.selectbox(
+                    "Group by Column",
+                    df.columns,
+                    help="Select column to group data by",
+                    key="string_agg_group_col"
+                )
+                
+                target_columns = st.multiselect(
+                    "Target Columns to Aggregate",
+                    df.columns,
+                    default=[df.columns[0]] if len(df.columns) > 0 else [],
+                    help="Select one or more columns whose values will be joined together",
+                    key="string_agg_target_cols"
+                )
+                
+                delimiter = st.text_input(
+                    "Delimiter / Separator",
+                    value=", ",
+                    help="Characters used to separate the values (e.g., ', ', '; ', '|', '\\n')",
+                    key="string_agg_delimiter"
+                )
+                
+                agg_mode = st.radio(
+                    "Aggregation Mode",
+                    ["Separate Columns", "Single Combined List"],
+                    help="Separate Columns aggregates each target column individually. Single Combined List merges them into a single list.",
+                    key="string_agg_mode"
+                )
+                
+                prefixes = {}
+                suffixes = {}
+                combine_sequence = "Row-by-Row"
+                enable_nested_agg = False
+                nested_value_col = None
+                nested_group_col = None
+                nested_val_prefix = ""
+                nested_val_suffix = ""
+                nested_grp_prefix = ""
+                nested_grp_suffix = ""
+                
+                if agg_mode == "Separate Columns":
+                    output_prefix = st.text_input(
+                        "Aggregated Column Output Name Prefix",
+                        value="List_of_",
+                        help="Prefix for the resulting aggregated string columns (e.g., 'List_of_')",
+                        key="string_agg_output_prefix"
+                    )
+                else:  # Single Combined List
+                    custom_output_name = st.text_input(
+                        "Combined Column Output Name",
+                        value="Combined_List",
+                        help="Name for the resulting aggregated string column",
+                        key="string_agg_output_name_single"
+                    )
+                    
+                    enable_nested_agg = st.checkbox(
+                        "Group Values by a Secondary Column (Nested Aggregation)",
+                        value=False,
+                        help="Groups primary values by a secondary column (e.g. lists Reg Nos grouped by Date, showing date at the end of each date's Reg Nos)",
+                        key="string_agg_enable_nested"
+                    )
+                    
+                    if enable_nested_agg:
+                        nested_val_col1, nested_val_col2 = st.columns(2)
+                        with nested_val_col1:
+                            nested_value_col = st.selectbox(
+                                "Primary Value Column (e.g., Reg No)",
+                                df.columns,
+                                index=0 if len(df.columns) > 0 else None,
+                                key="string_agg_nested_val_col"
+                            )
+                            nested_val_prefix = st.text_input(
+                                "Primary Value Prefix",
+                                value="C-",
+                                key="string_agg_nested_val_prefix"
+                            )
+                            nested_val_suffix = st.text_input(
+                                "Primary Value Suffix",
+                                value="",
+                                key="string_agg_nested_val_suffix"
+                            )
+                        with nested_val_col2:
+                            nested_group_col = st.selectbox(
+                                "Secondary Group Column (e.g., Date)",
+                                df.columns,
+                                index=1 if len(df.columns) > 1 else 0,
+                                key="string_agg_nested_grp_col"
+                            )
+                            nested_grp_prefix = st.text_input(
+                                "Secondary Value Prefix",
+                                value="dt-",
+                                key="string_agg_nested_grp_prefix"
+                            )
+                            nested_grp_suffix = st.text_input(
+                                "Secondary Value Suffix",
+                                value="",
+                                key="string_agg_nested_grp_suffix"
+                            )
+                    else:
+                        combine_sequence = st.selectbox(
+                            "Combine Values Sequence",
+                            ["Row-by-Row", "Column-by-Column"],
+                            help="Row-by-Row keeps values from the same row together. Column-by-Column aggregates column-wise.",
+                            key="string_agg_combine_sequence"
+                        )
+                        
+                        st.markdown("**Configure Column Formatting (Optional)**")
+                        for col in target_columns:
+                            st.caption(f"Formatting for: **{col}**")
+                            p_col1, p_col2 = st.columns(2)
+                            with p_col1:
+                                prefixes[col] = st.text_input(f"Prefix for '{col}'", value="", key=f"prefix_{col}")
+                            with p_col2:
+                                suffixes[col] = st.text_input(f"Suffix for '{col}'", value="", key=f"suffix_{col}")
+                
+                col_opts1, col_opts2 = st.columns(2)
+                with col_opts1:
+                    deduplicate = st.checkbox("Unique Values Only", value=True, help="Remove duplicate strings before joining", key="string_agg_dedup")
+                with col_opts2:
+                    sort_values = st.checkbox("Sort Alphabetically", value=True, help="Sort strings before joining", key="string_agg_sort")
+                    
+            with col2:
+                st.subheader("Filter Configuration")
+                
+                filter_column = st.selectbox(
+                    "Filter Column",
+                    df.columns,
+                    help="Select column to apply filter criteria",
+                    key="string_agg_filter_col"
+                )
+                
+                filter_operator = st.selectbox(
+                    "Filter Operator",
+                    ["No Filter", "equals", "not_equals", "greater_than", "less_than", 
+                     "greater_equal", "less_equal", "contains", "not_contains",
+                     "starts_with", "ends_with", "between", "in_list"],
+                    key="string_agg_filter_operator"
+                )
+                
+                filter_value = None
+                
+                if filter_operator in ["greater_than", "less_than", "greater_equal", "less_equal"]:
+                    if pd.api.types.is_numeric_dtype(df[filter_column]):
+                        filter_value = st.number_input("Filter Value", value=0.0, key="string_agg_filter_num_val")
+                    else:
+                        st.warning("This operator requires a numeric column")
+                
+                elif filter_operator in ["equals", "not_equals", "contains", "not_contains", "starts_with", "ends_with"]:
+                    filter_value = st.text_input("Filter Value", key="string_agg_filter_text_val")
+                
+                elif filter_operator == "between":
+                    if pd.api.types.is_numeric_dtype(df[filter_column]):
+                        col_a, col_b = st.columns(2)
+                        with col_a:
+                            min_val = st.number_input("Min Value", value=float(df[filter_column].min()), key="string_agg_min_val")
+                        with col_b:
+                            max_val = st.number_input("Max Value", value=float(df[filter_column].max()), key="string_agg_max_val")
+                        filter_value = [min_val, max_val]
+                    else:
+                        st.warning("Between operator requires a numeric column")
+                
+                elif filter_operator == "in_list":
+                    unique_vals = df[filter_column].dropna().unique()
+                    filter_value = st.multiselect("Select Values", unique_vals, key="string_agg_multiselect")
+
+            st.subheader("Export Options")
+            create_individual_sheets_string_agg = st.checkbox(
+                "Create Individual Sheets for Each Group",
+                value=False,
+                help="Create separate Excel sheets for each group value containing its original filtered rows",
+                key="individual_sheets_string_agg"
+            )
+
+            if st.button("🚀 Run String Aggregation", type="primary", key="run_string_agg_btn"):
+                if not enable_nested_agg and not target_columns:
+                    st.warning("Please select at least one Target Column to Aggregate")
+                else:
+                    # Normalize delimiter for newlines or tab
+                    norm_delimiter = delimiter
+                    if delimiter == "\\n":
+                        norm_delimiter = "\n"
+                    elif delimiter == "\\t":
+                        norm_delimiter = "\t"
+
+                    with st.spinner("Performing string aggregation..."):
+                        results = group_by_string_aggregation(
+                            df=df,
+                            group_column=group_column,
+                            filter_column=filter_column,
+                            filter_operator=filter_operator,
+                            filter_value=filter_value,
+                            target_columns=target_columns,
+                            delimiter=norm_delimiter,
+                            deduplicate=deduplicate,
+                            sort_values=sort_values,
+                            clean_empty=True,
+                            agg_mode=agg_mode,
+                            prefixes=prefixes,
+                            suffixes=suffixes,
+                            combine_sequence=combine_sequence,
+                            enable_nested=enable_nested_agg,
+                            nested_value_col=nested_value_col,
+                            nested_group_col=nested_group_col,
+                            nested_val_prefix=nested_val_prefix,
+                            nested_val_suffix=nested_val_suffix,
+                            nested_grp_prefix=nested_grp_prefix,
+                            nested_grp_suffix=nested_grp_suffix
+                        )
+                        
+                        if not results.empty:
+                            if agg_mode == "Single Combined List":
+                                results = results.rename(columns={"Combined_List": custom_output_name})
+                            else:
+                                # Rename columns to custom output names
+                                rename_map = {f"Concatenated_{col}": f"{output_prefix}{col}" for col in target_columns}
+                                results = results.rename(columns=rename_map)
+                            st.session_state.string_agg_results = results
+                            
+                            st.subheader("📊 String Aggregation Results")
+                            st.dataframe(results, width=WIDTH_STRETCH)
+                            
+                            st.subheader("💾 Export Results")
+                            with st.spinner("Generating Excel file..."):
+                                export_data = _build_string_agg_excel_bytes(
+                                    results,
+                                    group_column,
+                                    [nested_value_col, nested_group_col] if enable_nested_agg else target_columns,
+                                    create_individual_sheets_string_agg,
+                                    df
+                                )
+                                if export_data:
+                                    st.session_state.export_data_string_agg = export_data
+                                    st.session_state.export_filename_string_agg = f"string_aggregation_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+                                    st.success("✅ Excel file generated successfully! Click the download button below.")
+                                else:
+                                    st.error("❌ Failed to generate export file")
+                                    
+                            if st.session_state.export_data_string_agg:
+                                st.download_button(
+                                    label="📥 Download String Aggregation Excel",
+                                    data=st.session_state.export_data_string_agg,
+                                    file_name=st.session_state.export_filename_string_agg,
+                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                    key="download_string_agg_btn"
+                                )
+                        else:
+                            st.warning("No results found for the specified criteria or error occurred during processing.")
+        else:
+            st.info("📁 Please load data first in the File Management tab")
+
+    # Tab 11: Data Processing
+    with tab11:
         st.header("⚙️ Data Processing")
         
         if st.session_state.current_df is not None:
@@ -3308,7 +3877,7 @@ def main():
                     )
 
                     if not cleaned_df.empty:
-                        st.session_state.current_df = cleaned_df
+                        set_current_df(cleaned_df)
                         st.success(cleaning_message)
                         st.dataframe(cleaned_df.head(st.session_state.page_size), width=WIDTH_STRETCH)
 
@@ -3388,7 +3957,7 @@ def main():
                     )
 
                     if not pivot_result.empty:
-                        st.session_state.current_df = pivot_result
+                        set_current_df(pivot_result)
                         st.success(pivot_message)
                         st.dataframe(
                             pivot_result.head(st.session_state.page_size),
@@ -3471,7 +4040,7 @@ def main():
                     )
 
                     if not enriched_df.empty:
-                        st.session_state.current_df = enriched_df
+                        set_current_df(enriched_df)
                         st.success(enrichment_message)
                         st.dataframe(enriched_df.head(st.session_state.page_size), width=WIDTH_STRETCH)
 
@@ -3559,7 +4128,7 @@ def main():
                     )
 
                     if not advanced_df.empty:
-                        st.session_state.current_df = advanced_df
+                        set_current_df(advanced_df)
                         st.success(advanced_message)
                         st.dataframe(advanced_df.head(st.session_state.page_size), width=WIDTH_STRETCH)
 
@@ -3622,8 +4191,8 @@ def main():
         else:
             st.info("📁 Please load data first in the File Management tab")
 
-    # Tab 11: App Settings - Fixed version with proper state management
-    with tab11:
+    # Tab 12: App Settings - Fixed version with proper state management
+    with tab12:
         st.header("🛠️ Application Settings")
         st.info("Configure all application settings in one place")
         
@@ -3748,17 +4317,23 @@ def main():
             
             st.markdown('</div>', unsafe_allow_html=True)
 
-    # Tab 12: Export Data
-    with tab12:
+    # Tab 13: Export Data
+    with tab13:
         st.header("💾 Export Data")
         
         if st.session_state.current_df is not None:
             df = st.session_state.current_df
             
-            col1, col2 = st.columns([1, 2])
+            # Let user select columns to keep and order them
+            col_select, col_opts = st.columns([1.5, 1])
+            with col_select:
+                df_to_export, selected_cols = render_output_column_selector(df, "export_columns_selector_main")
+                if not selected_cols:
+                    st.warning("⚠️ Please select at least one column to export.")
+                    df_to_export = df.copy()
             
-            with col1:
-                st.subheader("Export Configuration")
+            with col_opts:
+                st.subheader("Export Formats & File Settings")
                 
                 # Export format selection
                 export_format = st.radio(
@@ -3769,7 +4344,6 @@ def main():
                 )
                 
                 # File naming
-                st.subheader("File Settings")
                 custom_filename = st.text_input(
                     "File Name",
                     value=f"excel_analysis_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
@@ -3777,7 +4351,11 @@ def main():
                     key="export_filename_main"
                 )
             
-            with col2:
+            st.markdown("---")
+            
+            # Show summary and preview on the exported dataframe
+            col_preview = st.container()
+            with col_preview:
                 st.subheader("Export Preview & Summary")
                 
                 # Data summary
@@ -3785,17 +4363,17 @@ def main():
                 st.write("**Data Summary**")
                 col_a, col_b, col_c = st.columns(3)
                 with col_a:
-                    st.metric("Total Rows", df.shape[0])
+                    st.metric("Total Rows", df_to_export.shape[0])
                 with col_b:
-                    st.metric("Total Columns", df.shape[1])
+                    st.metric("Total Columns", df_to_export.shape[1])
                 with col_c:
-                    st.metric("File Size", f"{df.memory_usage(deep=True).sum() / 1024**2:.2f} MB")
+                    st.metric("File Size", f"{df_to_export.memory_usage(deep=True).sum() / 1024**2:.2f} MB")
                 st.markdown('</div>', unsafe_allow_html=True)
                 
                 # Data preview
                 st.subheader("Data Preview")
                 preview_rows = st.slider("Preview Rows", 5, 50, 10, key="preview_slider")
-                st.dataframe(df.head(preview_rows), width=WIDTH_STRETCH)
+                st.dataframe(df_to_export.head(preview_rows), width=WIDTH_STRETCH)
                 
                 # Generate and download section
                 st.subheader("Generate Export")
@@ -3805,7 +4383,7 @@ def main():
                         try:
                             if export_format == "Excel (.xlsx)":
                                 export_data = export_dataframe_to_excel(
-                                    df,
+                                    df_to_export,
                                     "Data",
                                     f"{custom_filename}.xlsx"
                                 )
@@ -3813,12 +4391,12 @@ def main():
                                 file_ext = "xlsx"
                             
                             elif export_format == "CSV (.csv)":
-                                export_data = df.to_csv(index=False)
+                                export_data = df_to_export.to_csv(index=False)
                                 mime_type = "text/csv"
                                 file_ext = "csv"
                             
                             else:  # JSON format
-                                export_data = df.to_json(orient='records', indent=2)
+                                export_data = df_to_export.to_json(orient='records', indent=2)
                                 mime_type = "application/json"
                                 file_ext = "json"
                             
